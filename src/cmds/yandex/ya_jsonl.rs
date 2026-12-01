@@ -81,6 +81,14 @@ impl fmt::Display for Source {
 struct Block {
     source: Source,
     text: String,
+    priority: Priority,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Priority {
+    Fail,
+    Error,
+    Other,
 }
 
 struct Warning {
@@ -303,7 +311,7 @@ fn parse_numbered<'a>(
             }
             Kind::Message | Kind::Fail | Kind::Tests | Kind::SlowestTests => {
                 let (block, message) = diagnostic(fields, kind, &name, source)?;
-                if name == "fail" {
+                if block.priority == Priority::Fail {
                     failures.push(block);
                 } else {
                     if let Some(message) = message {
@@ -444,6 +452,13 @@ fn diagnostic(
             None
         }
     };
+    let priority = match kind {
+        Kind::Fail => Priority::Fail,
+        Kind::Message if fields.get("severity").and_then(Value::as_str) == Some("error") => {
+            Priority::Error
+        }
+        _ => Priority::Other,
+    };
     let mut context = Value::Object(fields);
     let mut text = format!("{name} [{source}] {context}\n");
     let mut message = None;
@@ -476,7 +491,14 @@ fn diagnostic(
         text.push_str(&body);
         text.push('\n');
     }
-    Ok((Block { source, text }, message))
+    Ok((
+        Block {
+            source,
+            text,
+            priority,
+        },
+        message,
+    ))
 }
 
 fn compact_messages(diagnostics: &[Block], messages: &[(usize, Message)]) -> CompactMessages {
@@ -570,6 +592,7 @@ fn add_native(
     let block = native.get_or_insert_with(|| Block {
         source,
         text: String::new(),
+        priority: Priority::Other,
     });
     block.source.last = source.last;
     block.text.push_str(line);
@@ -628,11 +651,13 @@ impl Summary {
         let guidance = (!guidance.is_empty()).then(|| Block {
             source,
             text: format!("finished guidance [{source}] {}\n", Value::Object(guidance)),
+            priority: Priority::Other,
         });
         Self {
             result: Block {
                 source,
                 text: format!("ya {handler} result {}\n", Value::Object(fields)),
+                priority: Priority::Other,
             },
             status,
             guidance,
@@ -798,9 +823,18 @@ impl Summary {
         const MAX_SAMPLE_BYTES: usize = 512;
         const MAX_SAMPLES: usize = 3;
         let finished = self.result.source;
-        // The parser puts failure records first. The final event has its own
+        // Keep source order within each priority. The final event has its own
         // source reference, so it never takes up a sample.
-        for count in (1..=self.diagnostics.len().min(MAX_SAMPLES)).rev() {
+        let samples: Vec<_> = [Priority::Fail, Priority::Error, Priority::Other]
+            .into_iter()
+            .flat_map(|priority| {
+                self.diagnostics
+                    .iter()
+                    .filter(move |block| block.priority == priority)
+            })
+            .take(MAX_SAMPLES)
+            .collect();
+        for count in (1..=samples.len()).rev() {
             let omitted = self.diagnostics.len() - count;
             let note = format!(
                 "[Showing {count} diagnostics; {omitted} omitted. See saved raw output.]\n\
@@ -814,7 +848,7 @@ impl Summary {
                 continue;
             }
             view.push_str(&note);
-            for block in &self.diagnostics[..count] {
+            for block in &samples[..count] {
                 append_excerpt(&mut view, block, share)?;
             }
             return Some(view);
@@ -1201,16 +1235,33 @@ mod tests {
     }
 
     #[test]
-    fn inventory_overflow_names_a_range_covering_omitted_records() {
-        let messages = "{\"type\":\"message\",\"text\":\"warning\"}\n".repeat(50);
-        let raw = format!("{START}\n{messages}{FINISH}");
-        let result = read(&raw, Some(0));
+    fn inventory_overflow_prioritizes_diagnostics_and_identifies_the_final_event() {
+        let messages: String = (0..50)
+            .map(|index| {
+                format!(
+                    "{{\"type\":\"message\",\"severity\":\"info\",\"text\":\"info {index}\"}}\n"
+                )
+            })
+            .collect();
+        let error = r#"{"type":"message","severity":"error","text":"producer error"}"#;
+        let failure = r#"{"type":"fail","text":"structured failure"}"#;
+        let finish = r#"{"type":"finished","exit_code":2,"category":"build_failed","counters":{},"advice":"more details"}"#;
+        let raw = format!("{START}\n{messages}{error}\n{failure}\n{finish}");
+        let result = read(&raw, Some(2));
         let view = result
-            .render(500, Some(Path::new("/tmp/raw.log")))
+            .render(700, Some(Path::new("/tmp/raw.log")))
             .expect("bounded recoverable inventory");
-        assert!(view.len() <= 500);
-        assert!(view.contains("entries omitted; see raw lines"));
-        assert!(view.contains("–51]"));
-        assert!(result.render(500, None).is_none());
+        assert!(view.len() <= 700);
+        assert!(view.contains(r#""exit_code":2,"category":"build_failed""#));
+        assert!(view.contains("Showing 3 diagnostics; 49 omitted"));
+        assert!(view.contains("Final event and guidance: raw line 54"));
+        assert!(view.contains("rtk ya-log -- '/tmp/raw.log'"));
+        assert!(view.contains(concat!(
+            "fail [raw line 53] {}\nstructured failure\n",
+            "message [raw line 52] {\"severity\":\"error\"}\nproducer error\n",
+            "message [raw line 2] {\"severity\":\"info\"}\ninfo 0\n"
+        )));
+        assert!(!view.contains("info 1\n"));
+        assert!(result.render(700, None).is_none());
     }
 }

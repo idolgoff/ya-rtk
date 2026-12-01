@@ -622,6 +622,39 @@ fn large_failure_inventory_samples_failures_before_the_large_finished_event() {
     assert_eq!(saved.lines().nth(108), raw.lines().last());
 }
 
+#[test]
+fn large_failure_inventory_shows_a_late_error_without_fail_records() {
+    let messages: String = (0..100)
+        .map(|index| {
+            let message = serde_json::json!({
+                "type": "message",
+                "severity": "info",
+                "text": format!("info {index}: {}", "λ".repeat(200)),
+            });
+            format!("{message}\n")
+        })
+        .collect();
+    let error = r#"{"type":"message","severity":"error","text":"sole actionable error"}"#;
+    let finished = r#"{"type":"finished","exit_code":2,"category":"build_failed","counters":{}}"#;
+    let raw = format!("{START}\n{messages}{error}\n{finished}\n");
+    let dir = tempfile::tempdir().unwrap();
+    let result = live(dir.path(), &["ya", "make"], &raw, 2, true);
+    assert_eq!(result.status.code(), Some(2));
+    let shown = combined(&result);
+    let error_position = shown
+        .find("message [raw line 104] {\"severity\":\"error\"}\nsole actionable error")
+        .expect("error sample with its original source");
+    let native_position = shown
+        .find("native output [raw lines 1–2]")
+        .expect("first lower-priority sample");
+    let info_position = shown.find("info 0:").expect("second lower-priority sample");
+    assert!(error_position < native_position && native_position < info_position);
+    assert!(!shown.contains("info 1:"));
+    assert!(shown.contains("Showing 3 diagnostics; 99 omitted"));
+    assert!(shown.contains("Final event and guidance: raw line 105"));
+    assert!(saved_diagnostics(&shown).ends_with(&raw));
+}
+
 fn test_stderr_fixture(stderr: &str) -> String {
     let stderr = serde_json::json!({
         "type": "message",

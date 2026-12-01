@@ -148,12 +148,13 @@ JSONL is returned as the original input when it fits the pipe capture limit.
 The default structured view is limited to 24 KiB. RTK uses excerpts only when
 it can save a complete copy of the captured stream. Without complete recovery,
 it keeps raw diagnostics. When a list is too large to give every diagnostic
-its own entry, RTK shows up to three diagnostics, with failures first, the
-omitted count, and the final event's source line. The saved raw output contains
-the complete diagnostic list and guidance. For live JSONL, a separate bounded
-event buffer retains diagnostics and final records independently of the
-10 MiB raw capture limit. It discards only validated progress during a recognized
-lifecycle. After raw capture fills, RTK still presents every diagnostic and the
+its own entry, RTK shows up to three diagnostics, prioritizing failure records
+and then error messages. It also shows the omitted count and the final event's
+source line. The saved raw output contains the complete diagnostic list and
+guidance. A separate bounded live event buffer retains diagnostics and final
+records independently of the 10 MiB raw capture limit. It discards only
+validated progress during a recognized lifecycle. After raw capture fills,
+RTK still presents every diagnostic and the
 verified final result; any saved prefix is explicitly labelled partial and cannot
 justify excerpts. If the diagnostic buffer itself fills, RTK streams the retained
 records and subsequent non-progress output verbatim, without a second summary.
