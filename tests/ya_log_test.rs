@@ -108,6 +108,53 @@ fn indexes_mixed_fragments_and_resolves_physical_lines() {
 }
 
 #[test]
+fn indexes_started_and_progress_with_unrecognized_fields_or_shapes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("routine.jsonl");
+    let fixture = [
+        r#"{"type":"started","ts":0,"epoch":1,"handler":"make"}"#,
+        r#"{"type":"progress","ts":1,"stage":"build","node":{"path":null,"elapsed":0.1}}"#,
+        r#"{"type":"progress","error":"critical"}"#,
+        r#"{"type":"started","error":"setup did not run"}"#,
+        r#"{"type":"started","handler":42}"#,
+        r#"{"type":"progress","ts":"later","active":1}"#,
+        r#"{"type":"progress","resources":[{"operation_id":1,"detail":"unexpected"}]}"#,
+        r#"{"type":"progress","done":"two"}"#,
+    ]
+    .join("\n");
+    fs::write(&path, fixture).unwrap();
+
+    let index = successful(reader(dir.path()).arg(&path).output().unwrap());
+    assert!(!index.contains("line 1:"));
+    assert!(!index.contains("line 2:"));
+    for (line, event, field) in [
+        ("3", "progress", "\"error\": \"critical\""),
+        ("4", "started", "\"error\": \"setup did not run\""),
+        ("5", "started", "\"handler\": 42"),
+        ("6", "progress", "\"ts\": \"later\""),
+        ("7", "progress", "\"detail\": \"unexpected\""),
+        ("8", "progress", "\"done\": \"two\""),
+    ] {
+        assert!(
+            index.contains(&format!("line {line}: unrecognized JSON {event}")),
+            "{index}"
+        );
+        let detail = successful(
+            reader(dir.path())
+                .arg(&path)
+                .args(["--line", line])
+                .output()
+                .unwrap(),
+        );
+        assert!(
+            detail.contains(&format!("physical line {line} (unrecognized JSON)")),
+            "{detail}"
+        );
+        assert!(detail.contains(field), "{detail}");
+    }
+}
+
+#[test]
 fn follows_index_continuation_for_literal_paths() {
     let dir = tempfile::tempdir().unwrap();
     let path = Path::new("-- saved $name & 'notes’; 100%.jsonl");

@@ -264,7 +264,8 @@ the saved-log path; pipe mode retains the usual `never_worse` fallback.
 
 | Invoked as | Pipeline |
 |------------|----------|
-| `rtk arc status …` | compact like `git status` |
+| `rtk arc status [paths…]` | compact recognized file rows; preserve native clean status, branch context and unfamiliar output |
+| `rtk arc status` with an option before `--` | native passthrough with inherited streams, including binary formats; bypasses RTK tee capture |
 | `rtk arc log …` | oneline bias; default `-n 10` if unset |
 | `rtk arc diff …` | normalize → `compact_diff` + tighten |
 | `rtk arc show …` | compact header + tightened patch |

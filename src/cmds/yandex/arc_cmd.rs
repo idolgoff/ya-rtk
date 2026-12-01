@@ -81,6 +81,7 @@ fn arc_filter_opts() -> runner::RunOptions<'static> {
 
 fn arc_status_filter_opts() -> runner::RunOptions<'static> {
     arc_filter_opts()
+        .passthrough_on_stderr()
         .preserve_line_endings()
         .no_trailing_newline()
 }
@@ -329,16 +330,12 @@ pub fn filter_arc_status(raw: &str) -> String {
             }
         }
 
-        let next_section = if line == trimmed && trimmed.starts_with("Changes to be committed:") {
-            Some(StatusSection::Staged)
-        } else if line == trimmed && trimmed.starts_with("Changes not staged for commit:") {
-            Some(StatusSection::Unstaged)
-        } else if line == trimmed && trimmed.starts_with("Untracked files:") {
-            Some(StatusSection::Untracked)
-        } else if line == trimmed && trimmed.starts_with("Unmerged paths:") {
-            Some(StatusSection::Unmerged)
-        } else {
-            None
+        let next_section = match line {
+            "Changes to be committed:" => Some(StatusSection::Staged),
+            "Changes not staged for commit:" => Some(StatusSection::Unstaged),
+            "Untracked files:" => Some(StatusSection::Untracked),
+            "Unmerged paths:" => Some(StatusSection::Unmerged),
+            _ => None,
         };
         if let Some(next_section) = next_section {
             if section != StatusSection::None && !section_has_entries {
@@ -351,9 +348,6 @@ pub fn filter_arc_status(raw: &str) -> String {
         if line == "nothing to commit, working tree clean"
             || line == "nothing to commit, working directory clean"
         {
-            if section != StatusSection::None && !section_has_entries {
-                return raw.to_owned();
-            }
             return raw.to_owned();
         }
         if is_arc_status_footer(line, section) {

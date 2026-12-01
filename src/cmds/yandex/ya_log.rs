@@ -1,5 +1,6 @@
 //! Read individual physical lines or a paged index from a saved ya log.
 
+use super::ya_jsonl::routine_event_name;
 use anyhow::{bail, Context, Result};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -154,8 +155,10 @@ impl<'a> Record<'a> {
                     Some("message") => ("message", Some(2)),
                     Some("tests") => ("tests", Some(2)),
                     Some("slowest_tests") => ("slowest_tests", Some(2)),
-                    Some("started") => ("started", None),
-                    Some("progress") => ("progress", None),
+                    Some("started" | "progress") => match routine_event_name(fields) {
+                        Some(name) => (name, None),
+                        None => ("unrecognized JSON", Some(3)),
+                    },
                     _ => ("unrecognized JSON", Some(3)),
                 },
             }

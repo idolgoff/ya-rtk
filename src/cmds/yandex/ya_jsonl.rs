@@ -188,19 +188,49 @@ fn decode_event(
     };
     let kind =
         Kind::recognize(&name).ok_or_else(|| Rejection::at(number, "unknown ya event type"))?;
-    if fields
-        .shift_remove("ts")
-        .is_some_and(|value| !value.is_number())
-    {
+    validate_event_envelope(&kind, &fields, number)?;
+    fields.shift_remove("ts");
+    Ok((kind, name, fields))
+}
+
+fn payload_fields(fields: &Map<String, Value>) -> impl Iterator<Item = (&str, &Value)> {
+    fields.iter().filter_map(|(key, value)| {
+        let key = key.as_str();
+        (!matches!(key, "type" | "ts")).then_some((key, value))
+    })
+}
+
+fn validate_event_envelope(
+    kind: &Kind,
+    fields: &Map<String, Value>,
+    number: usize,
+) -> Result<(), Rejection> {
+    if fields.get("ts").is_some_and(|value| !value.is_number()) {
         return Err(Rejection::at(number, "invalid ya event timestamp"));
     }
-    if fields
-        .keys()
-        .any(|key| !kind.fields().contains(&key.as_str()))
-    {
+    if payload_fields(fields).any(|(key, _)| !kind.fields().contains(&key)) {
         return Err(Rejection::at(number, "unknown field in ya event"));
     }
-    Ok((kind, name, fields))
+    Ok(())
+}
+
+/// Recognize a routine record in an already decoded saved log. Validation is
+/// per record because the saved file may contain only part of the stream.
+pub(super) fn routine_event_name(fields: &Map<String, Value>) -> Option<&'static str> {
+    let kind = Kind::recognize(fields.get("type")?.as_str()?)?;
+    let name = match kind {
+        Kind::Started => {
+            started_handler(fields, 0).ok()?;
+            "started"
+        }
+        Kind::Progress => {
+            validate_progress(fields, 0).ok()?;
+            "progress"
+        }
+        _ => return None,
+    };
+    validate_event_envelope(&kind, fields, 0).ok()?;
+    Some(name)
 }
 
 #[derive(Default)]
@@ -304,7 +334,7 @@ fn parse_numbered<'a>(
                 if handler.is_some() {
                     return Err(Rejection::at(number, "duplicate ya started event"));
                 }
-                handler = Some(started_handler(&fields, number)?);
+                handler = Some(started_handler(&fields, number)?.to_owned());
             }
             Kind::Finished => {
                 finished = Some(final_event(fields, source, expected_exit)?);
@@ -356,24 +386,23 @@ fn parse_numbered<'a>(
     )))
 }
 
-fn started_handler(fields: &Map<String, Value>, number: usize) -> Result<String, Rejection> {
+fn started_handler(fields: &Map<String, Value>, number: usize) -> Result<&str, Rejection> {
     if fields.get("epoch").is_some_and(|value| !value.is_number()) {
         return Err(Rejection::at(number, "invalid ya start epoch"));
     }
     let Some(handler) = fields.get("handler") else {
-        return Ok("?".to_owned());
+        return Ok("?");
     };
     handler
         .as_str()
         .filter(|value| !value.is_empty() && !value.chars().any(char::is_control))
-        .map(str::to_owned)
         .ok_or_else(|| Rejection::at(number, "invalid ya handler"))
 }
 
 /// Discard only recognized progress shapes. Diagnostic payloads are retained
 /// separately, but an unexpected nested progress field must not disappear.
 fn validate_progress(fields: &Map<String, Value>, number: usize) -> Result<(), Rejection> {
-    let valid = fields.iter().all(|(key, value)| match key.as_str() {
+    let valid = payload_fields(fields).all(|(key, value)| match key {
         "stage" => value.is_string(),
         "active" | "done" | "total" => value.is_number(),
         "node" => value.as_object().is_some_and(|node| {

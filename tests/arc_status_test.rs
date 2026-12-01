@@ -182,15 +182,53 @@ mod unix {
     }
 
     #[test]
-    fn arc_status_unknown_stderr_appended_preserves_dirty_native_output() {
+    fn arc_status_stderr_preserves_both_native_streams() {
         let stdout = "On branch trunk\nUntracked files:\n    path/new.txt\n";
-        let stderr = "warning: fetch failed (use \"arc fetch\" to update refs)\n";
-        let output = run_rtk(&["arc", "status"], None, stdout, stderr);
+        for stderr in [
+            "warning: fetch failed (use \"arc fetch\" to update refs)\n",
+            "    looks-like-a-path.txt\n",
+        ] {
+            let output = run_rtk(&["arc", "status"], None, stdout, stderr);
+            assert!(output.status.success());
+            assert_eq!(output.stdout, stdout.as_bytes());
+            assert_eq!(output.stderr, stderr.as_bytes());
+        }
+    }
+
+    #[test]
+    fn arc_status_stderr_cannot_extend_unterminated_filename() {
+        let stdout = b"On branch trunk\nUntracked files:\n    existing.txt";
+        let stderr = b"warning: metadata unavailable\n";
+        let output = run_rtk_bytes(&["arc", "status"], None, stdout, stderr);
         assert!(output.status.success());
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            format!("{stdout}{stderr}")
+        assert_eq!(output.stdout, stdout);
+        assert_eq!(output.stderr, stderr);
+    }
+
+    #[test]
+    fn arc_status_stderr_fallback_still_saves_raw_tee_capture() {
+        let dir = tempdir().expect("temp dir");
+        let paths = "    path/new.txt\n".repeat(40);
+        let stdout = format!("On branch trunk\nUntracked files:\n{paths}    existing.txt");
+        let stderr = "warning: metadata unavailable\n";
+        let output = run_rtk_fixture(
+            dir.path(),
+            &["arc", "status"],
+            None,
+            stdout.as_bytes(),
+            stderr.as_bytes(),
+            true,
         );
+        assert!(output.status.success());
+        assert_eq!(output.stdout, stdout.as_bytes());
+        assert_eq!(output.stderr, stderr.as_bytes());
+        let logs: Vec<_> = fs::read_dir(dir.path().join("tee"))
+            .expect("tee directory")
+            .map(|entry| entry.expect("tee log").path())
+            .collect();
+        assert_eq!(logs.len(), 1);
+        let saved = fs::read_to_string(&logs[0]).expect("read tee capture");
+        assert_eq!(saved, format!("{stdout}{stderr}"));
     }
 
     #[test]
@@ -199,5 +237,31 @@ mod unix {
         let output = run_rtk(&["pipe", "-f", "arc-status"], Some(raw), "", "");
         assert!(output.status.success());
         assert_eq!(String::from_utf8_lossy(&output.stdout), raw);
+    }
+
+    #[test]
+    fn arc_status_pipe_preserves_qualified_section_headers() {
+        let raw = "On branch topic\nUntracked files: some files hidden\n    other\n";
+        let output = run_rtk(&["pipe", "-f", "arc-status"], Some(raw), "", "");
+        assert!(output.status.success());
+        assert_eq!(output.stdout, raw.as_bytes());
+    }
+
+    #[test]
+    fn explicit_arc_status_inherits_output_even_when_tee_is_always_enabled() {
+        let dir = tempdir().expect("temp dir");
+        let raw = b"file\0".repeat(200);
+        let output = run_rtk_fixture(
+            dir.path(),
+            &["arc", "status", "-z"],
+            None,
+            &raw,
+            b"native diagnostic\n",
+            true,
+        );
+        assert!(output.status.success());
+        assert_eq!(output.stdout, raw);
+        assert_eq!(output.stderr, b"native diagnostic\n");
+        assert!(!dir.path().join("tee").exists());
     }
 }
