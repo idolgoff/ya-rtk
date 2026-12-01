@@ -24,12 +24,13 @@ use cmds::system::{
     deps, env_cmd, find_cmd, format_cmd, json_cmd, local_llm, log_cmd, ls, pipe_cmd, read, search,
     summary, tree, wc_cmd,
 };
-use cmds::yandex::{arc_cmd, ya_cmd};
+use cmds::yandex::{arc_cmd, ya_cmd, ya_log};
 
 use anyhow::{Context, Result};
 use clap::error::ErrorKind;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::ffi::OsString;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 /// Target agent for hook installation.
@@ -848,6 +849,18 @@ For raw execution use rtk proxy ya …"
         args: Vec<String>,
     },
 
+    /// Browse diagnostics in an already saved ya log
+    YaLog {
+        /// Path to the saved log
+        path: PathBuf,
+        /// Show this one-based physical line, decoding any JSONL text
+        #[arg(long)]
+        line: Option<NonZeroUsize>,
+        /// One-based page of the index or the selected line
+        #[arg(long, default_value = "1")]
+        page: NonZeroUsize,
+    },
+
     /// Yandex Arc VCS (`arc status|log|diff|show` filtered; other subcommands passthrough)
     #[command(name = "arc")]
     Arc {
@@ -1287,18 +1300,16 @@ enum GoCommands {
 }
 
 fn run_fallback(parse_error: clap::Error) -> Result<i32> {
+    // Missing commands and invalid RTK-only invocations get Clap's error.
+    // Inspect the OS argument before decoding the rest as UTF-8.
+    if std::env::args_os().nth(1).is_none_or(|command| {
+        core::constants::RTK_META_COMMANDS
+            .iter()
+            .any(|&name| command == name)
+    }) {
+        parse_error.exit();
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
-
-    // No args → show Clap's error (user ran just "rtk" with bad syntax)
-    if args.is_empty() {
-        parse_error.exit();
-    }
-
-    // RTK meta-commands should never fall back to raw execution.
-    // e.g. `rtk gain --badtypo` should show Clap's error, not try to run `gain` from $PATH.
-    if core::constants::RTK_META_COMMANDS.contains(&args[0].as_str()) {
-        parse_error.exit();
-    }
 
     let raw_command = args.join(" ");
     let error_message = core::utils::strip_ansi(&parse_error.to_string());
@@ -1580,10 +1591,19 @@ where
 }
 
 fn run_cli() -> Result<i32> {
-    // Fire-and-forget telemetry ping (1/day, non-blocking)
-    core::telemetry::maybe_ping();
+    let parsed = Cli::try_parse();
+    // The saved-log reader has no usage tracking or hook state to update.
+    if !matches!(
+        parsed,
+        Ok(Cli {
+            command: Commands::YaLog { .. },
+            ..
+        })
+    ) {
+        core::telemetry::maybe_ping();
+    }
 
-    let cli = match Cli::try_parse() {
+    let cli = match parsed {
         Ok(cli) => cli,
         Err(e) => {
             if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
@@ -1595,7 +1615,7 @@ fn run_cli() -> Result<i32> {
 
     // Warn if installed hook is outdated/missing (1/day, non-blocking).
     // Skip for Gain — it shows its own inline hook warning.
-    if !matches!(cli.command, Commands::Gain { .. }) {
+    if !matches!(cli.command, Commands::Gain { .. } | Commands::YaLog { .. }) {
         hooks::hook_check::maybe_warn();
     }
 
@@ -2412,6 +2432,11 @@ fn run_cli() -> Result<i32> {
         Commands::Mvn { args } => mvn_cmd::run(&args, cli.verbose)?,
 
         Commands::Ya { args } => ya_cmd::run(&args, cli.verbose)?,
+
+        Commands::YaLog { path, line, page } => {
+            ya_log::run(&path, line.map(NonZeroUsize::get), page.get())?;
+            0
+        }
 
         Commands::Arc { args } => arc_cmd::run(&args, cli.verbose)?,
 
