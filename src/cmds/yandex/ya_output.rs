@@ -28,6 +28,21 @@ pub fn present_jsonl(raw: &str, expected_exit: Option<i32>) -> Option<String> {
         // because every diagnostic is already present in the selected view.
         if let Some(exit_code) = expected_exit {
             if let Some(pending) = tee::prepare_tee_saved(raw, "ya", exit_code) {
+                if pending.saved().is_complete() {
+                    if let Some(compact) = summary.render_compacted_with_recovery(
+                        DISPLAY_LIMIT,
+                        &pending.saved().path,
+                        view.len(),
+                    ) {
+                        if never_worse(raw, &compact) == compact {
+                            return Some(if pending.persist().is_some() {
+                                compact
+                            } else {
+                                view
+                            });
+                        }
+                    }
+                }
                 let with_hint = format!("{}{}\n", view, pending.saved().hint());
                 if with_hint.len() <= DISPLAY_LIMIT
                     && never_worse(raw, &with_hint) == with_hint
@@ -49,7 +64,7 @@ pub fn present_jsonl(raw: &str, expected_exit: Option<i32>) -> Option<String> {
         }
     }
     eprintln!(
-        "[rtk] ya JSONL exceeds the display budget without complete recovery; retaining raw output"
+        "[rtk] ya JSONL exceeds the display budget for a recoverable summary; retaining raw output"
     );
     Some(raw.to_owned())
 }

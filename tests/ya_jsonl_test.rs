@@ -46,9 +46,13 @@ fn base_command_with_tee_mode(dir: &Path, tee_mode: &str) -> Command {
 }
 
 fn pipe(dir: &Path, filter: &str, input: &str) -> Output {
+    pipe_with_tee(dir, filter, input, false)
+}
+
+fn pipe_with_tee(dir: &Path, filter: &str, input: &str, tee: bool) -> Output {
     let mut child = base_command(dir)
         .args(["pipe", "-f", filter])
-        .env("RTK_TEE", "0")
+        .env("RTK_TEE", if tee { "1" } else { "0" })
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -393,6 +397,368 @@ fn clustered_listing_and_output_flags_preserve_native_text() {
 }
 
 #[cfg(unix)]
+const START: &str = r#"{"type":"started","handler":"test"}"#;
+const SUCCESS: &str = r#"{"type":"finished","exit_code":0,"category":null,"counters":{}}"#;
+
+fn saved_diagnostics(shown: &str) -> String {
+    let path = shown
+        .lines()
+        .find_map(|line| {
+            let argument = line.strip_prefix("Read saved diagnostics: rtk ya-log -- ")?;
+            argument.strip_prefix('\'')?.strip_suffix('\'')
+        })
+        .expect("one quoted saved-reader path");
+    fs::read_to_string(path).unwrap()
+}
+
+fn repeated_warnings() -> String {
+    [
+        START,
+        r#"{"type":"message","ts":1,"severity":"warning","path":"example/first","details":{"nested":{"a":1,"b":2}},"text":"repeat this long warning across multiple targets"}"#,
+        r#"{"type":"progress","stage":"test","done":1}"#,
+        "native diagnostic",
+        r#"{"type":"message","ts":2,"severity":"warning","path":"example/second","details":{"nested":{"b":2,"a":1}},"text":"repeat this long warning across multiple targets"}"#,
+        r#"{"type":"message","ts":3,"severity":"warning","path":"example/first","details":{"nested":{"a":1,"b":2}},"text":"repeat this long warning across multiple targets"}"#,
+        r#"{"type":"message","severity":"warning","details":{"nested":{"a":1,"b":3}},"text":"repeat this long warning across multiple targets"}"#,
+        r#"{"type":"message","severity":"error","details":{"nested":{"a":1,"b":2}},"text":"repeat this long warning across multiple targets"}"#,
+        r#"{"type":"message","severity":"warning","path":null,"details":{"nested":{"a":1,"b":2}},"text":"repeat this long warning across multiple targets"}"#,
+        r#"{"type":"message","severity":"warning","details":{"nested":{"a":1,"b":2}},"text":"repeat this long warning across multiple targets"}"#,
+        SUCCESS,
+        "",
+    ]
+    .join("\n")
+}
+
+#[test]
+fn groups_identical_warnings_on_pipe_and_live_without_a_tee() {
+    let raw = repeated_warnings();
+    let dir = tempfile::tempdir().unwrap();
+    for (result, offset) in [
+        (pipe(dir.path(), "ya-test", &raw), 0),
+        (live(dir.path(), &["ya", "test"], &raw, 0, false), 2),
+    ] {
+        assert_eq!(result.status.code(), Some(0));
+        let shown = combined(&result);
+        assert!(shown.contains("message (5 occurrences)"), "{shown}");
+        assert_eq!(shown.matches("repeat this long warning").count(), 3);
+        for (line, path) in [
+            (2, r#" "example/first""#),
+            (5, r#" "example/second""#),
+            (6, r#" "example/first""#),
+            (9, " null"),
+            (10, ""),
+        ] {
+            assert!(
+                shown.contains(&format!("[raw line {}]{path}\n", line + offset)),
+                "{shown}"
+            );
+        }
+        assert!(shown.contains("native diagnostic"));
+        assert!(shown.contains(r#"{"nested":{"a":1,"b":3}}"#));
+        assert!(shown.contains(r#""severity":"error""#));
+        assert!(!dir.path().join("tee").exists());
+    }
+}
+
+#[test]
+fn live_warning_group_with_complete_tee_links_to_the_saved_reader_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = repeated_warnings();
+    let shown = combined(&live_with_tee_mode(
+        dir.path(),
+        &["ya", "test"],
+        &raw,
+        0,
+        true,
+        "always",
+    ));
+    assert!(shown.contains("5 occurrences"));
+    assert_eq!(shown.matches("rtk ya-log ").count(), 1);
+    assert!(saved_diagnostics(&shown).ends_with(&raw));
+}
+
+#[test]
+fn warnings_remain_separate_on_failed_builds() {
+    let raw = repeated_warnings();
+    let dir = tempfile::tempdir().unwrap();
+    for (exit, final_event) in [
+        (
+            2,
+            r#"{"type":"finished","exit_code":2,"category":"build_failed","counters":{}}"#,
+        ),
+        (
+            0,
+            r#"{"type":"finished","exit_code":0,"category":"configure_error","counters":{}}"#,
+        ),
+        (
+            0,
+            r#"{"type":"finished","exit_code":0,"failed":{"build":["example/failure"]},"counters":{}}"#,
+        ),
+    ] {
+        let fixture = raw.replace(SUCCESS, final_event);
+        let shown = combined(&live(dir.path(), &["ya", "make"], &fixture, exit, false));
+        assert!(!shown.contains("occurrences)"), "{shown}");
+        assert_eq!(
+            shown.matches("repeat this long warning").count(),
+            7,
+            "{shown}"
+        );
+    }
+}
+
+#[test]
+fn large_warning_groups_preserve_exact_recovery_lines_or_fall_back_to_raw() {
+    let dir = tempfile::tempdir().unwrap();
+    for (bytes, fits_group) in [(16_000, true), (26_000, false)] {
+        let warning = |path| {
+            serde_json::json!({
+                "type": "message",
+                "severity": "warning",
+                "path": path,
+                "text": format!("start of warning {} end of warning", "x".repeat(bytes)),
+            })
+        };
+        let raw = format!(
+            "{START}\n{}\nindependent native line\n{}\n{SUCCESS}\n",
+            warning("example/first"),
+            warning("example/second")
+        );
+        let without_tee = pipe(dir.path(), "ya-test", &raw);
+        if fits_group {
+            let shown = combined(&without_tee);
+            assert!(shown.contains("2 occurrences"));
+            assert!(shown.contains("[raw line 2] \"example/first\""));
+            assert!(shown.contains("[raw line 4] \"example/second\""));
+            assert_eq!(shown.matches("start of warning").count(), 1);
+        } else {
+            assert_eq!(without_tee.stdout, raw.as_bytes());
+            let shown = combined(&pipe_with_tee(dir.path(), "ya-test", &raw, true));
+            assert!(!shown.contains("occurrences)"));
+            assert!(shown.contains("[excerpt; see raw line 2]"));
+            assert!(shown.contains("[excerpt; see raw line 4]"));
+            let path = shown
+                .lines()
+                .find_map(|line| line.strip_prefix("Raw output: "))
+                .unwrap();
+            assert_eq!(fs::read_to_string(path).unwrap(), raw);
+        }
+    }
+}
+
+#[test]
+fn large_target_inventory_is_neither_collapsed_nor_partially_grouped() {
+    let dir = tempfile::tempdir().unwrap();
+    let warnings: String = (0..110)
+        .map(|index| {
+            let warning = serde_json::json!({
+                "type": "message",
+                "severity": "warning",
+                "path": format!("example/{index}/{}", "x".repeat(240)),
+                "text": "a repeated warning",
+            });
+            format!("{warning}\n")
+        })
+        .collect();
+    let raw = format!("{START}\n{warnings}{SUCCESS}\n");
+    let result = pipe(dir.path(), "ya-test", &raw);
+    assert_eq!(result.stdout, raw.as_bytes());
+    let shown = combined(&pipe_with_tee(dir.path(), "ya-test", &raw, true));
+    assert!(!shown.contains("occurrences)"));
+    assert!(shown.contains("Showing 3 diagnostics; 107 omitted"));
+    assert!(shown.contains("Final event and guidance: raw line 112"));
+    assert_eq!(saved_diagnostics(&shown), raw);
+}
+
+#[test]
+fn large_failure_inventory_samples_failures_before_the_large_finished_event() {
+    let messages: String = (0..100)
+        .map(|index| {
+            let message = serde_json::json!({
+                "type": "message",
+                "severity": "info",
+                "text": format!("info {index}: {}", "λ".repeat(200)),
+            });
+            format!("{message}\n")
+        })
+        .collect();
+    let failures: String = (0..5)
+        .map(|index| {
+            let failure = serde_json::json!({
+                "type": "fail",
+                "path": format!("example/test-{index}"),
+                "text": format!("actionable {index}: {} tail {index}", "λ".repeat(400)),
+            });
+            format!("{failure}\n")
+        })
+        .collect();
+    let end = serde_json::json!({
+        "type": "finished",
+        "exit_code": 10,
+        "category": "test_failed",
+        "counters": {"tests": {"fail": 5}},
+        "text": "x".repeat(9_000),
+        "advice": "complete producer advice",
+    });
+    let raw = format!("{START}\n{messages}{failures}{end}\n");
+    let dir = tempfile::tempdir().unwrap();
+    let result = live(dir.path(), &["ya", "test"], &raw, 10, true);
+    assert_eq!(result.status.code(), Some(10));
+    let shown = combined(&result);
+    assert!(shown.starts_with("ya result {\"exit_code\":10,\"category\":\"test_failed\"}"));
+    assert!(shown.contains("Showing 3 diagnostics; 103 omitted"));
+    assert!(shown.contains("Final event and guidance: raw line 109"));
+    assert!(shown.contains("actionable 0:"));
+    assert!(shown.contains("actionable 1:"));
+    assert!(shown.contains("actionable 2:"));
+    assert!(!shown.contains("actionable 3:"));
+    assert!(!shown.contains("info 0:"));
+    let samples: Vec<_> = shown.split("fail [raw line ").skip(1).collect();
+    assert_eq!(samples.len(), 3);
+    assert!(samples
+        .iter()
+        .all(|sample| sample.len() + "fail [raw line ".len() <= 512));
+    let saved = saved_diagnostics(&shown);
+    assert!(saved.contains("actionable 4:"));
+    assert_eq!(saved.lines().nth(108), raw.lines().last());
+}
+
+#[test]
+fn large_failure_inventory_shows_a_late_error_without_fail_records() {
+    let messages: String = (0..100)
+        .map(|index| {
+            let message = serde_json::json!({
+                "type": "message",
+                "severity": "info",
+                "text": format!("info {index}: {}", "λ".repeat(200)),
+            });
+            format!("{message}\n")
+        })
+        .collect();
+    let error = r#"{"type":"message","severity":"error","text":"sole actionable error"}"#;
+    let finished = r#"{"type":"finished","exit_code":2,"category":"build_failed","counters":{}}"#;
+    let raw = format!("{START}\n{messages}{error}\n{finished}\n");
+    let dir = tempfile::tempdir().unwrap();
+    let result = live(dir.path(), &["ya", "make"], &raw, 2, true);
+    assert_eq!(result.status.code(), Some(2));
+    let shown = combined(&result);
+    let error_position = shown
+        .find("message [raw line 104] {\"severity\":\"error\"}\nsole actionable error")
+        .expect("error sample with its original source");
+    let native_position = shown
+        .find("native output [raw lines 1–2]")
+        .expect("first lower-priority sample");
+    let info_position = shown.find("info 0:").expect("second lower-priority sample");
+    assert!(error_position < native_position && native_position < info_position);
+    assert!(!shown.contains("info 1:"));
+    assert!(shown.contains("Showing 3 diagnostics; 99 omitted"));
+    assert!(shown.contains("Final event and guidance: raw line 105"));
+    assert!(saved_diagnostics(&shown).ends_with(&raw));
+}
+
+fn test_stderr_fixture(stderr: &str) -> String {
+    let stderr = serde_json::json!({
+        "type": "message",
+        "severity": "info",
+        "path": "example/test",
+        "details": { "tool": "test-runner" },
+        "text": format!("Test command err:\r\n{stderr}"),
+    });
+    format!("{START}\n{stderr}\n{SUCCESS}\n")
+}
+
+#[test]
+fn previews_successful_test_stderr_only_with_normal_complete_live_capture() {
+    let payload = format!(
+        "first stderr line\r\n{}\nthird stderr line",
+        "🦀".repeat(300)
+    );
+    let raw = test_stderr_fixture(&payload);
+    for (mode, enabled, usable, expected_preview) in [
+        ("always", true, true, true),
+        ("always", true, false, false),
+        ("always", false, true, false),
+        ("failures", true, true, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        if !usable {
+            fs::write(dir.path().join("tee"), "block tee directory").unwrap();
+        }
+        let result = live_with_tee_mode(dir.path(), &["ya", "test"], &raw, 0, enabled, mode);
+        assert_eq!(result.status.code(), Some(0));
+        let shown = combined(&result);
+        assert!(shown.contains(r#""path":"example/test","details":{"tool":"test-runner"}"#));
+        if expected_preview {
+            assert!(shown.contains("[test stderr excerpt; see raw line 4 in saved raw output]"));
+            assert!(!shown.contains("third stderr line"), "{shown}");
+            let first = "first stderr line\n";
+            let (_, rest) = shown.split_once(first).unwrap();
+            let second = rest.lines().next().unwrap();
+            assert!(second.starts_with('🦀') && second.chars().all(|c| c == '🦀'));
+            assert!(first.len() + second.len() <= 512);
+            let saved = saved_diagnostics(&shown);
+            assert_eq!(saved.lines().nth(3), raw.lines().nth(1));
+            assert!(saved.contains("third stderr line"));
+        } else {
+            assert!(shown.contains(&payload));
+            assert!(!shown.contains("test stderr excerpt"));
+            assert!(!shown.contains("rtk ya-log"));
+            assert!(!dir.path().join("tee").is_dir());
+        }
+    }
+}
+
+#[test]
+fn keeps_test_stderr_with_a_partial_tee_or_failed_final_status() {
+    let payload = format!(
+        "first stderr line\n{}\nlast stderr line",
+        "noise ".repeat(300)
+    );
+    let stderr = test_stderr_fixture(&payload);
+    let raw = stderr.replacen(
+        '\n',
+        &format!(
+            "\n{}",
+            "{\"type\":\"progress\",\"stage\":\"test\",\"done\":1}\n".repeat(25_000)
+        ),
+        1,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let shown = combined(&live_with_tee_mode(
+        dir.path(),
+        &["ya", "test"],
+        &raw,
+        0,
+        true,
+        "always",
+    ));
+    assert!(shown.contains(&payload));
+    assert!(shown.contains("[partial output:"), "{shown}");
+    assert!(!shown.contains("test stderr excerpt"));
+
+    let failed = stderr.replace(
+        SUCCESS,
+        r#"{"type":"finished","exit_code":10,"counters":{}}"#,
+    );
+    let shown = combined(&live(dir.path(), &["ya", "test"], &failed, 10, true));
+    assert!(shown.contains(&payload));
+    assert!(!shown.contains("test stderr excerpt"));
+}
+
+#[test]
+fn pipe_previews_test_stderr_only_when_recovery_is_already_needed() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = test_stderr_fixture(&format!("first\n{}\nlast", "x".repeat(1100)));
+    let shown = combined(&pipe_with_tee(dir.path(), "ya-test", &raw, true));
+    assert!(shown.contains(&"x".repeat(1100)));
+    assert!(!dir.path().join("tee").exists());
+
+    let raw = test_stderr_fixture(&format!("first\n{}\nlast", "x".repeat(25_000)));
+    let shown = combined(&pipe_with_tee(dir.path(), "ya-test", &raw, true));
+    assert!(shown.contains("[test stderr excerpt; see raw line 2 in saved raw output]"));
+    assert!(!shown.contains(&"x".repeat(513)));
+    assert_eq!(saved_diagnostics(&shown), raw);
+}
+
 #[test]
 fn live_compact_jsonl_keeps_normal_failure_recovery() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -592,6 +958,25 @@ fn live_success_stays_sparse_after_raw_capture_limit() {
             .collect();
         assert_eq!(logs.len(), usize::from(tee_mode == "always"));
     }
+}
+
+#[test]
+fn live_warning_groups_after_raw_capture_limit_reference_observation_order() {
+    let raw = repeated_warnings().replacen('\n', &format!("\n{}", progress_beyond_capture()), 1);
+    let dir = tempfile::tempdir().unwrap();
+    let result = live_with_tee_mode(dir.path(), &["ya", "test"], &raw, 0, true, "always");
+    assert_eq!(result.status.code(), Some(0));
+    let shown = combined(&result);
+    assert!(shown.contains("message (5 occurrences)"), "{shown}");
+    for target in ["example/first", "example/second"] {
+        assert!(shown
+            .lines()
+            .any(|line| line.starts_with("[event line ")
+                && line.ends_with(&format!(" \"{target}\""))));
+    }
+    assert_eq!(shown.matches(r#"] "example/first""#).count(), 2);
+    assert!(!shown.contains("[raw line"));
+    assert!(shown.contains("[partial output:"));
 }
 
 #[test]
