@@ -1,8 +1,13 @@
 //! Presentation of complete ya agent event streams. The producer's final event
 //! supplies the status and counters; diagnostic records do not change them.
 
+use super::ya_log;
 use serde_json::{Map, Value};
-use std::{fmt, path::Path};
+use std::{
+    collections::HashMap,
+    fmt::{self, Write as _},
+    path::Path,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LineLabel {
@@ -78,6 +83,23 @@ struct Block {
     text: String,
 }
 
+struct Warning {
+    context: Value,
+    path: Option<Value>,
+    body_start: usize,
+}
+
+enum Message {
+    Warning(Warning),
+    TestStderr { stderr_start: usize },
+}
+
+#[derive(Default)]
+struct CompactMessages {
+    warnings: HashMap<usize, String>,
+    stderr: HashMap<usize, String>,
+}
+
 struct FinalEvent {
     source: Source,
     fields: Map<String, Value>,
@@ -89,6 +111,7 @@ pub struct Summary {
     status: String,
     guidance: Option<Block>,
     diagnostics: Vec<Block>,
+    compact_messages: CompactMessages,
     exit_code: i32,
     has_failures: bool,
 }
@@ -251,6 +274,7 @@ fn parse_numbered<'a>(
     let mut finished = None;
     let mut failures = Vec::new();
     let mut diagnostics = Vec::new();
+    let mut messages = Vec::new();
     let mut native = None;
 
     for (number, line) in lines {
@@ -278,10 +302,13 @@ fn parse_numbered<'a>(
                 finished = Some(final_event(fields, source, expected_exit)?);
             }
             Kind::Message | Kind::Fail | Kind::Tests | Kind::SlowestTests => {
-                let block = diagnostic(fields, kind, &name, source)?;
+                let (block, message) = diagnostic(fields, kind, &name, source)?;
                 if name == "fail" {
                     failures.push(block);
                 } else {
+                    if let Some(message) = message {
+                        messages.push((diagnostics.len(), message));
+                    }
                     diagnostics.push(block);
                 }
             }
@@ -302,12 +329,22 @@ fn parse_numbered<'a>(
     };
     flush_native(&mut native, &mut diagnostics);
     let has_failures = !failures.is_empty();
+    let compact = finished.exit_code == 0
+        && !has_failures
+        && matches!(finished.fields.get("category"), None | Some(Value::Null))
+        && !finished.fields.get("failed").is_some_and(nonempty);
+    let compact_messages = if compact {
+        compact_messages(&diagnostics, &messages)
+    } else {
+        CompactMessages::default()
+    };
     failures.extend(diagnostics);
     Ok(Some(Summary::new(
         &handler,
         finished,
         failures,
         has_failures,
+        compact_messages,
     )))
 }
 
@@ -391,23 +428,128 @@ fn diagnostic(
     kind: Kind,
     name: &str,
     source: Source,
-) -> Result<Block, Rejection> {
+) -> Result<(Block, Option<Message>), Rejection> {
     let number = source.first;
-    let text = match kind {
+    let body = match kind {
         Kind::Message | Kind::Fail => {
             let Some(Value::String(text)) = fields.shift_remove("text") else {
                 return Err(Rejection::at(number, "missing ya diagnostic text"));
             };
-            format!("{name} [{source}] {}\n{text}\n", Value::Object(fields))
+            Some(text)
         }
         _ => {
             if !fields.get("tests").is_some_and(Value::is_array) {
                 return Err(Rejection::at(number, "missing ya test listing"));
             }
-            format!("{name} [{source}] {}\n", Value::Object(fields))
+            None
         }
     };
-    Ok(Block { source, text })
+    let mut context = Value::Object(fields);
+    let mut text = format!("{name} [{source}] {context}\n");
+    let mut message = None;
+    if let Some(body) = body {
+        let body_start = text.len();
+        if kind == Kind::Message {
+            message = match context.get("severity").and_then(Value::as_str) {
+                Some("warning") => {
+                    let path = context
+                        .as_object_mut()
+                        .and_then(|fields| fields.shift_remove("path"));
+                    context.sort_all_objects();
+                    Some(Message::Warning(Warning {
+                        context,
+                        path,
+                        body_start,
+                    }))
+                }
+                Some("info") if body.len() > 1024 => {
+                    let prefix = ["Test command err:\n", "Test command err:\r\n"]
+                        .into_iter()
+                        .find(|prefix| body.starts_with(prefix));
+                    prefix.map(|prefix| Message::TestStderr {
+                        stderr_start: body_start + prefix.len(),
+                    })
+                }
+                _ => None,
+            };
+        }
+        text.push_str(&body);
+        text.push('\n');
+    }
+    Ok((Block { source, text }, message))
+}
+
+fn compact_messages(diagnostics: &[Block], messages: &[(usize, Message)]) -> CompactMessages {
+    struct Occurrence<'a> {
+        index: usize,
+        block: &'a Block,
+        path: Option<&'a Value>,
+    }
+
+    let mut groups: HashMap<_, Vec<_>> = HashMap::new();
+    let mut compact = CompactMessages::default();
+    for (index, message) in messages {
+        let block = &diagnostics[*index];
+        match message {
+            Message::Warning(warning) => groups
+                .entry((&warning.context, &block.text[warning.body_start..]))
+                .or_default()
+                .push(Occurrence {
+                    index: *index,
+                    block,
+                    path: warning.path.as_ref(),
+                }),
+            Message::TestStderr { stderr_start } if block.source.label == LineLabel::Raw => {
+                compact
+                    .stderr
+                    .insert(*index, test_stderr_preview(block, *stderr_start));
+            }
+            Message::TestStderr { .. } => {}
+        }
+    }
+
+    for ((context, body), occurrences) in groups {
+        if occurrences.len() < 2 {
+            continue;
+        }
+        let mut group = format!(
+            "message ({} occurrences) {context}\n{body}",
+            occurrences.len()
+        );
+        for occurrence in &occurrences {
+            let _ = write!(group, "[{}]", occurrence.block.source);
+            if let Some(path) = occurrence.path {
+                let _ = write!(group, " {path}");
+            }
+            group.push('\n');
+        }
+        if group.len()
+            < occurrences
+                .iter()
+                .map(|item| item.block.text.len())
+                .sum::<usize>()
+        {
+            compact.warnings.insert(occurrences[0].index, group);
+            for occurrence in &occurrences[1..] {
+                compact.warnings.insert(occurrence.index, String::new());
+            }
+        }
+    }
+    compact
+}
+
+fn test_stderr_preview(block: &Block, stderr_start: usize) -> String {
+    let stderr = &block.text[stderr_start..];
+    let preview = stderr[..stderr.floor_char_boundary(512)]
+        .lines()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "{}{preview}\n[test stderr excerpt; see {} in saved raw output]\n",
+        &block.text[..stderr_start],
+        block.source
+    )
 }
 
 fn add_native(
@@ -459,6 +601,7 @@ impl Summary {
         finished: FinalEvent,
         diagnostics: Vec<Block>,
         has_failures: bool,
+        compact_messages: CompactMessages,
     ) -> Self {
         let FinalEvent {
             source,
@@ -494,6 +637,7 @@ impl Summary {
             status,
             guidance,
             diagnostics,
+            compact_messages,
             exit_code,
             has_failures,
         }
@@ -508,9 +652,14 @@ impl Summary {
     /// the view is emitted. This formatter never reads or writes the path.
     /// Without recovery, leave oversized diagnostics to the caller's raw fallback.
     pub fn render(&self, max_bytes: usize, raw_path: Option<&Path>) -> Option<String> {
-        let path = raw_path
-            .and_then(Path::to_str)
-            .filter(|path| !path.is_empty() && !path.chars().any(char::is_control));
+        let reader_note = raw_path.and_then(saved_reader_note);
+        if let Some(view) = reader_note
+            .as_deref()
+            .and_then(|note| self.stderr_view(max_bytes, note))
+        {
+            return Some(view);
+        }
+        let path = raw_path.and_then(usable_recovery_path);
         let raw_note = path.map(|path| format!("Raw output: {path}\n"));
         let guidance_note = self.guidance.as_ref().and_then(|block| {
             path.map(|_| format!("Read full ya guidance at {}.\n", block.source))
@@ -518,15 +667,52 @@ impl Summary {
 
         if let Some(note) = raw_note.as_deref() {
             if self.has_failures || guidance_note.is_some() {
-                if let Some(view) = self.full_view(max_bytes, note, guidance_note.as_deref()) {
+                if let Some(view) = self.full_view(max_bytes, note, guidance_note.as_deref(), false)
+                {
                     return Some(view);
                 }
             }
         }
-        if let Some(view) = self.full_view(max_bytes, "", None) {
+        if let Some(view) = self.full_view(max_bytes, "", None, false) {
             return Some(view);
         }
-        self.clipped_view(max_bytes, raw_note.as_deref()?, guidance_note.as_deref())
+        self.clipped_view(
+            max_bytes,
+            raw_note.as_deref()?,
+            guidance_note.as_deref(),
+            reader_note.as_deref(),
+        )
+    }
+
+    /// The caller must persist a complete capture before emitting this view.
+    pub(super) fn render_compacted_with_recovery(
+        &self,
+        max_bytes: usize,
+        raw_path: &Path,
+        full_view_bytes: usize,
+    ) -> Option<String> {
+        let note = saved_reader_note(raw_path)?;
+        if let Some(view) = self
+            .stderr_view(max_bytes, &note)
+            .filter(|view| view.len() < full_view_bytes)
+        {
+            return Some(view);
+        }
+        if self.compact_messages.warnings.is_empty() {
+            return None;
+        }
+        self.full_view(max_bytes, &note, None, false)
+    }
+
+    fn stderr_view(&self, max_bytes: usize, reader_note: &str) -> Option<String> {
+        if self.compact_messages.stderr.is_empty() {
+            return None;
+        }
+        let guidance_note = self
+            .guidance
+            .as_ref()
+            .map(|block| format!("Read full ya guidance at {}.\n", block.source));
+        self.full_view(max_bytes, reader_note, guidance_note.as_deref(), true)
     }
 
     fn full_view(
@@ -534,16 +720,26 @@ impl Summary {
         max_bytes: usize,
         raw_note: &str,
         guidance_note: Option<&str>,
+        preview_stderr: bool,
     ) -> Option<String> {
         let guidance = guidance_note
             .or(self.guidance.as_ref().map(|block| block.text.as_str()))
             .unwrap_or_default();
+        let diagnostics = self.diagnostics.iter().enumerate().map(|(index, block)| {
+            self.compact_messages
+                .warnings
+                .get(&index)
+                .or_else(|| {
+                    if preview_stderr {
+                        self.compact_messages.stderr.get(&index)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(&block.text)
+        });
         let length = self.result.text.len()
-            + self
-                .diagnostics
-                .iter()
-                .map(|block| block.text.len())
-                .sum::<usize>()
+            + diagnostics.clone().map(String::len).sum::<usize>()
             + raw_note.len()
             + guidance.len();
         if length > max_bytes {
@@ -552,8 +748,8 @@ impl Summary {
         let mut view = String::with_capacity(length);
         view.push_str(&self.result.text);
         view.push_str(raw_note);
-        for block in &self.diagnostics {
-            view.push_str(&block.text);
+        for text in diagnostics {
+            view.push_str(text);
         }
         view.push_str(guidance);
         Some(view)
@@ -564,58 +760,79 @@ impl Summary {
         max_bytes: usize,
         raw_note: &str,
         guidance_note: Option<&str>,
+        reader_note: Option<&str>,
     ) -> Option<String> {
+        const MIN_SHARE: usize = 256;
         // Keep the status readable even when the producer's final payload is large.
         let result_in_header = self.result.text.len() <= max_bytes / 3;
-        let mut view = if result_in_header {
-            self.result.text.clone()
+        let lead = if result_in_header {
+            &self.result.text
         } else {
-            self.status.clone()
+            &self.status
         };
-        view.push_str(raw_note);
-        view.push_str(guidance_note.unwrap_or_default());
-        let budget = max_bytes.checked_sub(view.len())?;
-        let blocks: Vec<_> = (!result_in_header)
+        let guidance_note = guidance_note.unwrap_or_default();
+        let budget = max_bytes.checked_sub(lead.len() + raw_note.len() + guidance_note.len())?;
+        let block_count = self.diagnostics.len() + usize::from(!result_in_header);
+        if block_count > budget / MIN_SHARE {
+            return self.inventory_view(
+                format!("{lead}{}", reader_note.unwrap_or(raw_note)),
+                max_bytes,
+            );
+        }
+        let mut view = format!("{lead}{raw_note}{guidance_note}");
+        // A grouped warning can refer to nonconsecutive lines. Clip the
+        // original records individually so their recovery coordinates stay exact.
+        let share = budget / block_count.max(1);
+        for block in (!result_in_header)
             .then_some(&self.result)
             .into_iter()
             .chain(&self.diagnostics)
-            .collect();
-        append_bounded(&mut view, budget, &blocks)?;
+        {
+            append_excerpt(&mut view, block, share)?;
+        }
         Some(view)
+    }
+
+    fn inventory_view(&self, mut view: String, max_bytes: usize) -> Option<String> {
+        const MIN_SAMPLE_BYTES: usize = 128;
+        const MAX_SAMPLE_BYTES: usize = 512;
+        const MAX_SAMPLES: usize = 3;
+        let finished = self.result.source;
+        // The parser puts failure records first. The final event has its own
+        // source reference, so it never takes up a sample.
+        for count in (1..=self.diagnostics.len().min(MAX_SAMPLES)).rev() {
+            let omitted = self.diagnostics.len() - count;
+            let note = format!(
+                "[Showing {count} diagnostics; {omitted} omitted. See saved raw output.]\n\
+                 Final event and guidance: {finished}\n"
+            );
+            let Some(budget) = max_bytes.checked_sub(view.len() + note.len()) else {
+                continue;
+            };
+            let share = MAX_SAMPLE_BYTES.min(budget / count);
+            if share < MIN_SAMPLE_BYTES {
+                continue;
+            }
+            view.push_str(&note);
+            for block in &self.diagnostics[..count] {
+                append_excerpt(&mut view, block, share)?;
+            }
+            return Some(view);
+        }
+        None
     }
 }
 
-fn append_bounded(view: &mut String, budget: usize, blocks: &[&Block]) -> Option<()> {
-    const MIN_SHARE: usize = 128;
-    if blocks.is_empty() {
-        return Some(());
-    }
-    let mut shown = blocks.len().min(budget / MIN_SHARE);
-    let mut note = String::new();
-    if shown < blocks.len() {
-        // Reserve room before choosing how many source records fit.
-        shown = blocks
-            .len()
-            .min(budget.saturating_sub(MIN_SHARE) / MIN_SHARE);
-        let omitted = &blocks[shown..];
-        let first = omitted.iter().map(|block| block.source.first).min()?;
-        let last = omitted.iter().map(|block| block.source.last).max()?;
-        note = format!(
-            "[{} entries omitted; see {}]\n",
-            omitted.len(),
-            Source {
-                first,
-                last,
-                label: omitted.first()?.source.label,
-            },
-        );
-    }
-    let share = budget.checked_sub(note.len())? / shown.max(1);
-    for block in &blocks[..shown] {
-        append_excerpt(view, block, share)?;
-    }
-    view.push_str(&note);
-    Some(())
+fn usable_recovery_path(path: &Path) -> Option<&str> {
+    path.to_str()
+        .filter(|path| !path.is_empty() && !path.chars().any(char::is_control))
+}
+
+fn saved_reader_note(path: &Path) -> Option<String> {
+    let command = ya_log::view_command(path, None, None)?;
+    Some(format!(
+        "Read saved diagnostics: {command}\nPut --line N before -- to select a raw line.\n"
+    ))
 }
 
 fn append_excerpt(view: &mut String, block: &Block, limit: usize) -> Option<()> {

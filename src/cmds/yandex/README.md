@@ -127,6 +127,11 @@ text, and any final guidance. Progress events are omitted from the compact
 view. A failure event remains diagnostic evidence; the final `finished` event
 is the source of the reported result.
 
+After a clean success, repeated warnings with the same text and metadata share
+one message when this saves space. The summary lists the source line and exact
+target of each occurrence, including repeated targets. If that view exceeds the
+display budget, recovery uses the original diagnostic records.
+
 For a live `rtk ya` command, the `finished.exit_code` must match the actual
 child-process status. RTK returns that child status unchanged. A malformed,
 unknown, incomplete or mismatched stream is shown as captured raw output with a
@@ -140,11 +145,13 @@ stream's own final event but has no original child process status to compare;
 the `rtk pipe` command's exit status remains its own. Invalid or incomplete
 JSONL is returned as the original input when it fits the pipe capture limit.
 
-The default structured view is limited to 24 KiB. RTK adds excerpts and
-physical raw-line references only when it can save a complete copy of the
-captured stream; without complete recovery it keeps raw diagnostics rather
-than clipping them away. For live JSONL, a separate bounded event buffer retains
-diagnostics and final records throughout the command, independently of the
+The default structured view is limited to 24 KiB. RTK uses excerpts only when
+it can save a complete copy of the captured stream. Without complete recovery,
+it keeps raw diagnostics. When a list is too large to give every diagnostic
+its own entry, RTK shows up to three diagnostics, with failures first, the
+omitted count, and the final event's source line. The saved raw output contains
+the complete diagnostic list and guidance. For live JSONL, a separate bounded
+event buffer retains diagnostics and final records independently of the
 10 MiB raw capture limit. It discards only validated progress during a recognized
 lifecycle. After raw capture fills, RTK still presents every diagnostic and the
 verified final result; any saved prefix is explicitly labelled partial and cannot
@@ -165,6 +172,15 @@ hint when it fits both the display and never-worse budgets. A size-limited norma
 capture is labelled partial; it is never used to justify clipping diagnostics.
 Pipe JSONL uses saved recovery when excerpts are needed, without inferring an
 original live-process tee policy.
+
+After a clean success, informational `Test command err:` messages over 1 KiB
+can show a preview of up to two stderr lines (512 bytes). The summary names the
+complete saved output and the raw line for the full diagnostic. Previews use
+captures already eligible under the tee rules above.
+
+When these compact views have a complete saved capture, the printed
+`rtk ya-log` command opens its diagnostic index. Add `--line N` before the
+printed `--` separator to view a specific raw line.
 
 ### Detail controls
 
