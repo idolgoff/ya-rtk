@@ -17,6 +17,13 @@ use regex::Regex;
 /// never fails on the source encoding, so a garbled line still surfaces
 /// instead of vanishing along with everything downstream of it.
 fn read_lines_lossy(reader: impl Read) -> impl Iterator<Item = String> {
+    read_lines_lossy_with_endings(reader, false)
+}
+
+fn read_lines_lossy_with_endings(
+    reader: impl Read,
+    preserve_line_endings: bool,
+) -> impl Iterator<Item = String> {
     let mut reader = BufReader::new(reader);
     let mut buffer = Vec::new();
     let mut done = false;
@@ -31,7 +38,7 @@ fn read_lines_lossy(reader: impl Read) -> impl Iterator<Item = String> {
                 None
             }
             Ok(_) => {
-                if buffer.last() == Some(&b'\n') {
+                if !preserve_line_endings && buffer.last() == Some(&b'\n') {
                     buffer.pop();
                     if buffer.last() == Some(&b'\r') {
                         buffer.pop();
@@ -250,6 +257,7 @@ pub enum FilterMode<'a> {
     #[allow(dead_code)]
     Buffered(Box<dyn Fn(&str) -> String + 'a>),
     CaptureOnly,
+    CaptureWithLineEndings,
     Passthrough,
 }
 
@@ -482,13 +490,15 @@ pub fn run_streaming(
         stdout_thread.join().ok();
         stderr_thread.join().ok();
     } else {
+        let preserve_line_endings = matches!(stdout_mode, FilterMode::CaptureWithLineEndings);
+        let normalized_ending = if preserve_line_endings { "" } else { "\n" };
         let stderr_thread = std::thread::spawn(move || -> String {
             let mut raw_err = String::new();
             let mut capped = false;
-            for line in read_lines_lossy(stderr) {
-                if raw_err.len() + line.len() < RAW_CAP {
+            for line in read_lines_lossy_with_endings(stderr, preserve_line_endings) {
+                if raw_err.len() + line.len() + normalized_ending.len() <= RAW_CAP {
                     raw_err.push_str(&line);
-                    raw_err.push('\n');
+                    raw_err.push_str(normalized_ending);
                 } else if !capped {
                     capped = true;
                 }
@@ -528,11 +538,11 @@ pub fn run_streaming(
                         Ok(_) => {}
                     }
                 }
-                FilterMode::CaptureOnly => {
-                    for line in read_lines_lossy(stdout) {
-                        if raw_stdout.len() + line.len() < RAW_CAP {
+                FilterMode::CaptureOnly | FilterMode::CaptureWithLineEndings => {
+                    for line in read_lines_lossy_with_endings(stdout, preserve_line_endings) {
+                        if raw_stdout.len() + line.len() + normalized_ending.len() <= RAW_CAP {
                             raw_stdout.push_str(&line);
-                            raw_stdout.push('\n');
+                            raw_stdout.push_str(normalized_ending);
                         } else if !capped_out {
                             capped_out = true;
                             eprintln!(
