@@ -1301,8 +1301,16 @@ enum GoCommands {
 
 fn run_fallback(parse_error: clap::Error) -> Result<i32> {
     // Missing commands and invalid RTK-only invocations get Clap's error.
-    // Inspect the OS argument before decoding the rest as UTF-8.
-    if std::env::args_os().nth(1).is_none_or(|command| {
+    // Skip only leading CLI switches that take no value. Keep the original
+    // arguments for external fallback, and check this before UTF-8 decoding.
+    let command = std::env::args_os()
+        .skip(1)
+        .find(|arg| match arg.as_encoded_bytes() {
+            b"--verbose" | b"--ultra-compact" | b"--skip-env" => false,
+            [b'-', b'v', rest @ ..] if rest.iter().all(|&byte| byte == b'v') => false,
+            _ => true,
+        });
+    if command.is_none_or(|command| {
         core::constants::RTK_META_COMMANDS
             .iter()
             .any(|&name| command == name)

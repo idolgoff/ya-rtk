@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -14,9 +15,14 @@ fn isolated(command: &mut Command, dir: &Path) {
         .env("RTK_TELEMETRY_DISABLED", "1");
 }
 
-fn reader(dir: &Path) -> Command {
+fn rtk(dir: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_rtk"));
     isolated(&mut command, dir);
+    command
+}
+
+fn reader(dir: &Path) -> Command {
+    let mut command = rtk(dir);
     command.arg("ya-log");
     command
 }
@@ -193,10 +199,45 @@ fn handles_unreadable_inputs_and_out_of_range_selections() {
     }
 }
 
+#[test]
+fn invalid_reader_option_reports_a_usage_error_with_leading_rtk_flags() {
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = [OsStr::new("log.jsonl")].into_iter();
+    #[cfg(unix)]
+    let paths = paths.chain([OsStr::from_bytes(b"nonutf8-\xFF.jsonl")]);
+
+    for path in paths {
+        for flags in [
+            &[][..],
+            &["-v"],
+            &["-vv", "--skip-env"],
+            &["--verbose", "--ultra-compact"],
+        ] {
+            let output = rtk(dir.path())
+                .args(flags)
+                .arg("ya-log")
+                .arg(path)
+                .args(["--page", "0"])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(2), "{flags:?}: {stderr}");
+            assert!(
+                stderr.contains("invalid value '0' for '--page <PAGE>'"),
+                "{stderr}"
+            );
+            assert!(output.stdout.is_empty());
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn reads_non_utf8_paths_without_fabricating_a_shell_command() {
-    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    use std::os::unix::ffi::OsStrExt;
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(OsStr::from_bytes(b"nonutf8-\xFF.jsonl"));
@@ -211,10 +252,4 @@ fn reads_non_utf8_paths_without_fabricating_a_shell_command() {
             .unwrap(),
     );
     assert!(second.contains("line 17: native"));
-    let invalid = reader(dir.path())
-        .arg(&path)
-        .args(["--page", "0"])
-        .output()
-        .unwrap();
-    assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid value"));
 }
