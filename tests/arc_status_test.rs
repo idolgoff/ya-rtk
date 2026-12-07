@@ -194,6 +194,20 @@ mod unix {
     }
 
     #[test]
+    fn arc_status_in_memory_stdout_does_not_block_stderr() {
+        let large = vec![b'x'; 4 * 1024 * 1024];
+        let small = b"diagnostic";
+        assert_small_stream_arrives_first(&large, small, false);
+    }
+
+    #[test]
+    fn arc_status_in_memory_stderr_does_not_block_stdout() {
+        let large = vec![b'x'; 4 * 1024 * 1024];
+        let small = b"branch status";
+        assert_small_stream_arrives_first(small, &large, true);
+    }
+
+    #[test]
     fn arc_status_oversized_stdout_does_not_block_stderr() {
         let large = vec![b'x'; 10 * 1024 * 1024 + 1];
         let small = b"diagnostic";
