@@ -7,14 +7,21 @@
 use crate::cmds::yandex::adapters::generic_fail::MAX_FAIL_BLOCKS;
 use crate::core::tee::SavedOutput;
 use crate::core::utils::strip_ansi;
+use std::borrow::Cow;
+
+pub(super) fn native_failure(line: &str) -> Option<Cow<'_, str>> {
+    let clean = if line.contains('\x1b') {
+        Cow::Owned(strip_ansi(line))
+    } else {
+        Cow::Borrowed(line)
+    };
+    clean.trim_start().starts_with("[fail]").then_some(clean)
+}
 
 fn failure_lines(raw: &str) -> impl Iterator<Item = (usize, String)> + '_ {
     raw.lines().enumerate().filter_map(|(index, line)| {
-        let clean = strip_ansi(line);
-        let label = clean.trim();
-        label
-            .starts_with("[fail]")
-            .then(|| (index + 1, label.chars().take(160).collect()))
+        let label = native_failure(line)?;
+        Some((index + 1, label.trim().chars().take(160).collect()))
     })
 }
 

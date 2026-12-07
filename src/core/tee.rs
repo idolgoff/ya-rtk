@@ -2,7 +2,7 @@
 
 use super::constants::RTK_DATA_DIR;
 use crate::core::config::Config;
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 /// Minimum output size to tee (smaller outputs don't need recovery)
@@ -189,6 +189,27 @@ fn prepare_tee_file(
     max_file_size: usize,
     max_files: usize,
 ) -> Option<PendingOutput> {
+    let retained = raw.floor_char_boundary(raw.len().min(max_file_size));
+    prepare_tee_prefix(
+        &raw.as_bytes()[..retained],
+        retained,
+        raw.len(),
+        command_slug,
+        tee_dir,
+        max_file_size,
+        max_files,
+    )
+}
+
+fn prepare_tee_prefix(
+    input: impl Read,
+    retained_bytes: usize,
+    raw_len: usize,
+    command_slug: &str,
+    tee_dir: &std::path::Path,
+    truncation_limit: usize,
+    max_files: usize,
+) -> Option<PendingOutput> {
     if max_files == 0 {
         return None;
     }
@@ -208,29 +229,21 @@ fn prepare_tee_file(
         .tempfile_in(&tee_dir)
         .ok()?;
 
-    let mut retained_bytes = raw.len().min(max_file_size);
-    while !raw.is_char_boundary(retained_bytes) {
-        retained_bytes -= 1;
+    let written = io::copy(&mut input.take(retained_bytes as u64), &mut file).ok()?;
+    if written != retained_bytes as u64 {
+        return None;
     }
-    // Round down, never beyond the configured byte cap.
-    let content = if raw.len() > max_file_size {
-        format!(
-            "{}\n\n--- truncated at {} bytes ---",
-            &raw[..retained_bytes],
-            max_file_size
-        )
-    } else {
-        raw.to_string()
-    };
-
-    file.write_all(content.as_bytes()).ok()?;
+    let truncated = raw_len > retained_bytes;
+    if truncated {
+        write!(file, "\n\n--- truncated at {} bytes ---", truncation_limit).ok()?;
+    }
     let path = file.path().with_extension("log");
     Some(PendingOutput {
         file,
         saved: SavedOutput {
             path,
             retained_bytes,
-            truncated: raw.len() > retained_bytes,
+            truncated,
         },
         max_files,
     })
@@ -242,12 +255,44 @@ pub fn tee_raw(raw: &str, command_slug: &str, exit_code: i32) -> Option<PathBuf>
     tee_saved(raw, command_slug, exit_code).map(|saved| saved.path)
 }
 
+/// Save a byte-for-byte prefix of a command whose output was already forwarded.
+pub fn tee_raw_bytes(
+    input: impl Read,
+    raw_len: usize,
+    command_slug: &str,
+    exit_code: i32,
+) -> Option<PathBuf> {
+    let (tee_dir, config) = tee_destination(raw_len, exit_code)?;
+    prepare_tee_prefix(
+        input,
+        raw_len.min(config.max_file_size),
+        raw_len,
+        command_slug,
+        &tee_dir,
+        config.max_file_size,
+        config.max_files,
+    )?
+    .persist()
+    .map(|saved| saved.path)
+}
+
 pub fn tee_saved(raw: &str, command_slug: &str, exit_code: i32) -> Option<SavedOutput> {
     prepare_tee_saved(raw, command_slug, exit_code)?.persist()
 }
 
 /// Apply the normal tee policy without publishing or rotating the capture yet.
 pub fn prepare_tee_saved(raw: &str, command_slug: &str, exit_code: i32) -> Option<PendingOutput> {
+    let (tee_dir, config) = tee_destination(raw.len(), exit_code)?;
+    prepare_tee_file(
+        raw,
+        command_slug,
+        &tee_dir,
+        config.max_file_size,
+        config.max_files,
+    )
+}
+
+fn tee_destination(raw_len: usize, exit_code: i32) -> Option<(PathBuf, TeeConfig)> {
     // Check RTK_TEE=0 env override (disable)
     if std::env::var("RTK_TEE").ok().as_deref() == Some("0") {
         return None;
@@ -256,15 +301,8 @@ pub fn prepare_tee_saved(raw: &str, command_slug: &str, exit_code: i32) -> Optio
     let config = Config::load().ok()?;
     let tee_dir = get_tee_dir(&config)?;
 
-    let tee_dir = should_tee(&config.tee, raw.len(), exit_code, Some(tee_dir))?;
-
-    prepare_tee_file(
-        raw,
-        command_slug,
-        &tee_dir,
-        config.tee.max_file_size,
-        config.tee.max_files,
-    )
+    let tee_dir = should_tee(&config.tee, raw_len, exit_code, Some(tee_dir))?;
+    Some((tee_dir, config.tee))
 }
 
 fn display_path(path: &std::path::Path) -> String {

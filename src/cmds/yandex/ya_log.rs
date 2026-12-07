@@ -1,6 +1,6 @@
 //! Read individual physical lines or a paged index from a saved ya log.
 
-use super::ya_jsonl::routine_event_name;
+use super::{source_lines::native_failure, ya_jsonl::routine_event_name};
 use anyhow::{bail, Context, Result};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -162,7 +162,7 @@ impl<'a> Record<'a> {
                     _ => ("unrecognized JSON", Some(3)),
                 },
             }
-        } else if raw.trim_start().starts_with("[fail]") {
+        } else if native_failure(&raw).is_some() {
             ("native", Some(0))
         } else if raw.trim().is_empty() {
             ("blank", None)
@@ -251,16 +251,24 @@ pub(super) fn view_command(
     line: Option<usize>,
     page: Option<usize>,
 ) -> Option<String> {
-    let path = path.to_str()?;
-    if path.is_empty() || path.chars().any(char::is_control) {
-        return None;
-    }
-    let mut command = "rtk ya-log".to_owned();
+    let executable = quote_path(&std::env::current_exe().ok()?)?;
+    let path = quote_path(path)?;
+    let invoke = if cfg!(windows) { "& " } else { "" };
+    let mut command = format!("{invoke}{executable} ya-log");
     if let Some(line) = line {
         write!(command, " --line {line}").unwrap();
     }
     if let Some(page) = page {
         write!(command, " --page {page}").unwrap();
+    }
+    write!(command, " -- {path}").unwrap();
+    (command.len() <= COMMAND_BYTES).then_some(command)
+}
+
+fn quote_path(path: &Path) -> Option<String> {
+    let path = path.to_str()?;
+    if path.is_empty() || path.chars().any(char::is_control) {
+        return None;
     }
     let quoted = if cfg!(windows) {
         // PowerShell single-quoted strings use doubled apostrophes.
@@ -273,8 +281,7 @@ pub(super) fn view_command(
     } else {
         path.replace('\'', "'\\''")
     };
-    write!(command, " -- '{quoted}'").unwrap();
-    (command.len() <= COMMAND_BYTES).then_some(command)
+    Some(format!("'{quoted}'"))
 }
 
 fn append_next(output: &mut String, path: &Path, line: Option<usize>, page: usize) {

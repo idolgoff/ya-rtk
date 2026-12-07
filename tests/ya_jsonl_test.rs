@@ -404,10 +404,12 @@ fn saved_diagnostics(shown: &str) -> String {
     let path = shown
         .lines()
         .find_map(|line| {
-            let argument = line.strip_prefix("Read saved diagnostics: rtk ya-log -- ")?;
+            let command = line.strip_prefix("Read saved diagnostics: ")?;
+            let (_, argument) = command.split_once(" ya-log -- ")?;
             argument.strip_prefix('\'')?.strip_suffix('\'')
         })
-        .expect("one quoted saved-reader path");
+        .expect("one quoted saved-reader path")
+        .replace("'\\''", "'");
     fs::read_to_string(path).unwrap()
 }
 
@@ -473,8 +475,23 @@ fn live_warning_group_with_complete_tee_links_to_the_saved_reader_once() {
         "always",
     ));
     assert!(shown.contains("5 occurrences"));
-    assert_eq!(shown.matches("rtk ya-log ").count(), 1);
+    let prefix = "Read saved diagnostics: ";
+    assert_eq!(shown.matches(prefix).count(), 1);
     assert!(saved_diagnostics(&shown).ends_with(&raw));
+    let command = shown
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix))
+        .expect("saved reader command");
+    let recovered = Command::new("/bin/sh")
+        .args(["-c", command])
+        .current_dir(dir.path())
+        .env("PATH", dir.path())
+        .output()
+        .unwrap();
+    assert!(recovered.status.success(), "{recovered:?}");
+    let index = String::from_utf8(recovered.stdout).unwrap();
+    assert!(index.contains("Ya log index"), "{index}");
+    assert!(index.contains("repeat this long warning"), "{index}");
 }
 
 #[test]
@@ -701,7 +718,7 @@ fn previews_successful_test_stderr_only_with_normal_complete_live_capture() {
         } else {
             assert!(shown.contains(&payload));
             assert!(!shown.contains("test stderr excerpt"));
-            assert!(!shown.contains("rtk ya-log"));
+            assert!(!shown.contains("Read saved diagnostics: "));
             assert!(!dir.path().join("tee").is_dir());
         }
     }

@@ -1,10 +1,12 @@
 #[cfg(unix)]
 mod unix {
     use std::fs;
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Output, Stdio};
+    use std::process::{Child, Command, Output, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
     use tempfile::tempdir;
 
     fn arc_stub(dir: &Path) -> PathBuf {
@@ -13,7 +15,7 @@ mod unix {
         let arc = bin.join("arc");
         fs::write(
             &arc,
-            "#!/bin/sh\ncat \"$ARC_TEST_STDOUT_FILE\"\ncat \"$ARC_TEST_STDERR_FILE\" >&2\n",
+            "#!/bin/sh\ncat \"$ARC_TEST_STDOUT_FILE\"\ncat \"$ARC_TEST_STDERR_FILE\" >&2\nexit \"$ARC_TEST_EXIT_CODE\"\n",
         )
         .expect("arc stub");
         let mut permissions = fs::metadata(&arc).expect("arc metadata").permissions();
@@ -38,7 +40,7 @@ mod unix {
         arc_stderr: &[u8],
     ) -> Output {
         let dir = tempdir().expect("temp dir");
-        run_rtk_fixture(dir.path(), args, stdin, arc_stdout, arc_stderr, false)
+        run_rtk_fixture(dir.path(), args, stdin, arc_stdout, arc_stderr, 0, false)
     }
 
     fn run_rtk_fixture(
@@ -47,8 +49,25 @@ mod unix {
         stdin: Option<&[u8]>,
         arc_stdout: &[u8],
         arc_stderr: &[u8],
+        exit_code: i32,
         tee_always: bool,
     ) -> Output {
+        spawn_rtk_fixture(
+            dir, args, stdin, arc_stdout, arc_stderr, exit_code, tee_always,
+        )
+        .wait_with_output()
+        .expect("rtk output")
+    }
+
+    fn spawn_rtk_fixture(
+        dir: &Path,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+        arc_stdout: &[u8],
+        arc_stderr: &[u8],
+        exit_code: i32,
+        tee_always: bool,
+    ) -> Child {
         let bin = arc_stub(dir);
         let stdout_file = dir.join("arc.stdout");
         let stderr_file = dir.join("arc.stderr");
@@ -81,6 +100,7 @@ mod unix {
             .env("PATH", path)
             .env("ARC_TEST_STDOUT_FILE", stdout_file)
             .env("ARC_TEST_STDERR_FILE", stderr_file)
+            .env("ARC_TEST_EXIT_CODE", exit_code.to_string())
             .env("HOME", dir)
             .env("XDG_CONFIG_HOME", config_root)
             .env("RTK_DB_PATH", dir.join("history.db"))
@@ -101,7 +121,7 @@ mod unix {
                 .write_all(input)
                 .expect("write stdin");
         }
-        child.wait_with_output().expect("rtk output")
+        child
     }
 
     #[test]
@@ -131,6 +151,113 @@ mod unix {
     }
 
     #[test]
+    fn arc_status_fallback_preserves_non_utf8_stdout() {
+        let stdout = b"On branch trunk\r\nUntracked files:\r\n    bad\xffname.txt";
+        let output = run_rtk_bytes(&["arc", "status"], None, stdout, b"");
+        assert!(output.status.success());
+        assert_eq!(output.stdout, stdout);
+        assert!(output.stderr.is_empty());
+    }
+
+    #[test]
+    fn arc_status_fallback_preserves_binary_streams_and_failure_exit_code() {
+        let dir = tempdir().expect("temp dir");
+        let stdout = b"stdout\xff\r\n";
+        let stderr = b"stderr\xfd";
+        let output = run_rtk_fixture(
+            dir.path(),
+            &["arc", "status"],
+            None,
+            stdout,
+            stderr,
+            23,
+            false,
+        );
+        assert_eq!(output.status.code(), Some(23));
+        assert_eq!(output.stdout, stdout);
+        assert_eq!(output.stderr, stderr);
+    }
+
+    #[test]
+    fn arc_status_fallback_forwards_oversized_streams_in_full() {
+        let mut stdout = b"On branch trunk\nUntracked files:\n    ".to_vec();
+        stdout.resize(10 * 1024 * 1024, b'a');
+        stdout.extend_from_slice(b"\xff\r\n");
+        let mut stderr = vec![b'x'; 10 * 1024 * 1024];
+        stderr.extend_from_slice(b"\xfdbad");
+        let output = run_rtk_bytes(&["arc", "status"], None, &stdout, &stderr);
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), stdout.len());
+        assert_eq!(output.stderr.len(), stderr.len());
+        assert!(output.stdout == stdout);
+        assert!(output.stderr == stderr);
+    }
+
+    #[test]
+    fn arc_status_oversized_stdout_does_not_block_stderr() {
+        let large = vec![b'x'; 10 * 1024 * 1024 + 1];
+        let small = b"diagnostic";
+        assert_small_stream_arrives_first(&large, small, false);
+    }
+
+    #[test]
+    fn arc_status_oversized_stderr_does_not_block_stdout() {
+        let large = vec![b'x'; 10 * 1024 * 1024 + 1];
+        let small = b"branch status";
+        assert_small_stream_arrives_first(small, &large, true);
+    }
+
+    fn assert_small_stream_arrives_first(stdout: &[u8], stderr: &[u8], stdout_first: bool) {
+        let dir = tempdir().expect("temp dir");
+        let mut child = spawn_rtk_fixture(
+            dir.path(),
+            &["arc", "status"],
+            None,
+            stdout,
+            stderr,
+            0,
+            false,
+        );
+        let (mut reader, small, large): (Box<dyn Read + Send>, &[u8], &[u8]) = if stdout_first {
+            (
+                Box::new(child.stdout.take().expect("stdout")),
+                stdout,
+                stderr,
+            )
+        } else {
+            (
+                Box::new(child.stderr.take().expect("stderr")),
+                stderr,
+                stdout,
+            )
+        };
+        let (sender, receiver) = mpsc::channel();
+        let size = small.len();
+        std::thread::spawn(move || {
+            let mut observed = vec![0; size];
+            let _ = sender.send(reader.read_exact(&mut observed).map(|_| observed));
+        });
+        let first = receiver.recv_timeout(Duration::from_secs(10));
+        if !matches!(&first, Ok(Ok(_))) {
+            let _ = child.kill();
+            child.wait().expect("reap blocked rtk process");
+        }
+        let first = first
+            .expect("small stream arrived while the other pipe was blocked")
+            .expect("read small stream");
+        let output = child.wait_with_output().expect("rtk output");
+        assert_eq!(first, small);
+        assert!(output.status.success());
+        let remaining = if stdout_first {
+            output.stderr
+        } else {
+            output.stdout
+        };
+        assert_eq!(remaining.len(), large.len());
+        assert!(remaining == large);
+    }
+
+    #[test]
     fn arc_status_tee_always_saves_native_output() {
         let dir = tempdir().expect("temp dir");
         let entries = "     modified:    path/file.txt\n".repeat(40);
@@ -143,6 +270,7 @@ mod unix {
             None,
             raw.as_bytes(),
             b"",
+            0,
             true,
         );
         assert!(output.status.success());
@@ -206,29 +334,30 @@ mod unix {
     }
 
     #[test]
-    fn arc_status_stderr_fallback_still_saves_raw_tee_capture() {
+    fn arc_status_stderr_fallback_saves_non_utf8_tee_capture() {
         let dir = tempdir().expect("temp dir");
         let paths = "    path/new.txt\n".repeat(40);
         let stdout = format!("On branch trunk\nUntracked files:\n{paths}    existing.txt");
-        let stderr = "warning: metadata unavailable\n";
+        let stderr = b"warning: metadata unavailable \xff\r\nfinal diagnostic";
         let output = run_rtk_fixture(
             dir.path(),
             &["arc", "status"],
             None,
             stdout.as_bytes(),
-            stderr.as_bytes(),
+            stderr,
+            0,
             true,
         );
         assert!(output.status.success());
         assert_eq!(output.stdout, stdout.as_bytes());
-        assert_eq!(output.stderr, stderr.as_bytes());
+        assert_eq!(output.stderr, stderr);
         let logs: Vec<_> = fs::read_dir(dir.path().join("tee"))
             .expect("tee directory")
             .map(|entry| entry.expect("tee log").path())
             .collect();
         assert_eq!(logs.len(), 1);
-        let saved = fs::read_to_string(&logs[0]).expect("read tee capture");
-        assert_eq!(saved, format!("{stdout}{stderr}"));
+        let saved = fs::read(&logs[0]).expect("read tee capture");
+        assert_eq!(saved, [stdout.as_bytes(), stderr].concat());
     }
 
     #[test]
@@ -257,6 +386,7 @@ mod unix {
             None,
             &raw,
             b"native diagnostic\n",
+            0,
             true,
         );
         assert!(output.status.success());

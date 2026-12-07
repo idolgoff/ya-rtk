@@ -81,8 +81,7 @@ fn arc_filter_opts() -> runner::RunOptions<'static> {
 
 fn arc_status_filter_opts() -> runner::RunOptions<'static> {
     arc_filter_opts()
-        .passthrough_on_stderr()
-        .preserve_line_endings()
+        .capture_exact_output()
         .no_trailing_newline()
 }
 
@@ -284,7 +283,7 @@ pub fn filter_arc_status(raw: &str) -> String {
     let stripped = strip_ansi_lite(raw);
     let mut out: Vec<String> = Vec::new();
     let mut branch: Option<String> = None;
-    let mut ahead_behind = String::new();
+    let mut tracking: Option<String> = None;
     let mut section = StatusSection::None;
     let mut section_has_entries = false;
     let mut tracked_indent = None;
@@ -307,22 +306,32 @@ pub fn filter_arc_status(raw: &str) -> String {
                 branch = Some(trimmed.to_string());
                 continue;
             }
-            if trimmed.starts_with("Your branch is up-to-date with '")
-                && trimmed.ends_with("'.")
-            {
+            if let Some(rest) = trimmed.strip_prefix("Your branch is up-to-date with ") {
+                let Some(upstream) = rest.strip_prefix('\'').and_then(|s| s.strip_suffix("'."))
+                else {
+                    return raw.to_owned();
+                };
+                if upstream.is_empty() || tracking.is_some() {
+                    return raw.to_owned();
+                }
+                tracking = Some(format!(" [up-to-date '{upstream}']"));
                 continue;
             }
             if let Some(rest) = trimmed.strip_prefix("Your branch is ahead of ") {
-                if let Some(n) = extract_by_n_commits(rest) {
-                    ahead_behind = format!(" [ahead {n}]");
+                if let Some((upstream, n)) =
+                    extract_tracking_commits(rest).filter(|_| tracking.is_none())
+                {
+                    tracking = Some(format!(" [ahead {n} '{upstream}']"));
                 } else {
                     return raw.to_owned();
                 }
                 continue;
             }
             if let Some(rest) = trimmed.strip_prefix("Your branch is behind ") {
-                if let Some(n) = extract_by_n_commits(rest) {
-                    ahead_behind.push_str(&format!(" [behind {n}]"));
+                if let Some((upstream, n)) =
+                    extract_tracking_commits(rest).filter(|_| tracking.is_none())
+                {
+                    tracking = Some(format!(" [behind {n} '{upstream}']"));
                 } else {
                     return raw.to_owned();
                 }
@@ -378,13 +387,16 @@ pub fn filter_arc_status(raw: &str) -> String {
 
     // Unknown native status output and empty status sections may hide state we
     // cannot safely represent. Preserve the original output byte-for-byte.
-    if (section != StatusSection::None && !section_has_entries) || out.is_empty() {
+    if (section != StatusSection::None && !section_has_entries)
+        || out.is_empty()
+        || (tracking.is_some() && branch.is_none())
+    {
         return raw.to_string();
     }
 
     let mut result = Vec::new();
     if let Some(b) = branch {
-        result.push(format!("* {b}{ahead_behind}"));
+        result.push(format!("* {b}{}", tracking.unwrap_or_default()));
     }
     result.extend(out);
 
@@ -426,16 +438,20 @@ fn is_arc_status_footer(line: &str, section: StatusSection) -> bool {
     }
 }
 
-fn extract_by_n_commits(rest: &str) -> Option<usize> {
+fn extract_tracking_commits(rest: &str) -> Option<(&str, usize)> {
     // "'ref' by N commits." / "'ref' by N commit."
     let by = rest.find(" by ")?;
+    let upstream = rest[..by].strip_prefix('\'')?.strip_suffix('\'')?;
+    if upstream.is_empty() {
+        return None;
+    }
     let after = &rest[by + 4..];
     let n: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
     let suffix = &after[n.len()..];
     if suffix != " commit." && suffix != " commits." {
         return None;
     }
-    n.parse().ok()
+    Some((upstream, n.parse().ok()?))
 }
 
 fn parse_status_entry(line: &str, section: StatusSection, indent: usize) -> Option<String> {
@@ -983,8 +999,52 @@ mod tests {
     fn status_compacts_recognized_git_tracking_with_dirty_paths() {
         let raw = "On branch feat/example\nYour branch is behind 'origin/trunk' by 1 commit.\nUntracked files:\n    path/new.txt\n";
         let out = filter_arc_status(raw);
-        assert!(out.contains("* feat/example [behind 1]"), "{out}");
+        assert!(
+            out.contains("* feat/example [behind 1 'origin/trunk']"),
+            "{out}"
+        );
         assert!(out.contains("?? path/new.txt"), "{out}");
+    }
+
+    #[test]
+    fn status_keeps_distinct_upstreams_and_tracking_states() {
+        for (description, expected) in [
+            (
+                "up-to-date with 'arcadia/users/alice/topic'.",
+                "[up-to-date 'arcadia/users/alice/topic']",
+            ),
+            (
+                "up-to-date with 'arcadia/users/bob/topic'.",
+                "[up-to-date 'arcadia/users/bob/topic']",
+            ),
+            (
+                "ahead of 'origin/first' by 2 commits.",
+                "[ahead 2 'origin/first']",
+            ),
+            (
+                "behind 'origin/second' by 1 commit.",
+                "[behind 1 'origin/second']",
+            ),
+        ] {
+            let raw = format!(
+                "On branch topic\nYour branch is {description}\nUntracked files:\n    new.txt\n"
+            );
+            let out = filter_arc_status(&raw);
+            assert!(out.contains(expected), "{out}");
+            assert!(out.contains("?? new.txt"), "{out}");
+        }
+    }
+
+    #[test]
+    fn status_preserves_ambiguous_tracking_preambles() {
+        for preamble in [
+            "Your branch is up-to-date with ''.\n",
+            "Your branch is ahead of origin/trunk by 2 commits.\n",
+            "Your branch is up-to-date with 'first'.\nYour branch is behind 'second' by 1 commit.\n",
+        ] {
+            let raw = format!("On branch topic\n{preamble}Untracked files:\n    new.txt\n");
+            assert_eq!(filter_arc_status(&raw), raw);
+        }
     }
 
     #[test]

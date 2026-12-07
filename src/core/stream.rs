@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
+use tempfile::SpooledData;
 
 #[cfg(test)]
 use regex::Regex;
@@ -17,13 +18,6 @@ use regex::Regex;
 /// never fails on the source encoding, so a garbled line still surfaces
 /// instead of vanishing along with everything downstream of it.
 fn read_lines_lossy(reader: impl Read) -> impl Iterator<Item = String> {
-    read_lines_lossy_with_endings(reader, false)
-}
-
-fn read_lines_lossy_with_endings(
-    reader: impl Read,
-    preserve_line_endings: bool,
-) -> impl Iterator<Item = String> {
     let mut reader = BufReader::new(reader);
     let mut buffer = Vec::new();
     let mut done = false;
@@ -38,7 +32,7 @@ fn read_lines_lossy_with_endings(
                 None
             }
             Ok(_) => {
-                if !preserve_line_endings && buffer.last() == Some(&b'\n') {
+                if buffer.last() == Some(&b'\n') {
                     buffer.pop();
                     if buffer.last() == Some(&b'\r') {
                         buffer.pop();
@@ -257,7 +251,6 @@ pub enum FilterMode<'a> {
     #[allow(dead_code)]
     Buffered(Box<dyn Fn(&str) -> String + 'a>),
     CaptureOnly,
-    CaptureWithLineEndings,
     Passthrough,
 }
 
@@ -490,15 +483,13 @@ pub fn run_streaming(
         stdout_thread.join().ok();
         stderr_thread.join().ok();
     } else {
-        let preserve_line_endings = matches!(stdout_mode, FilterMode::CaptureWithLineEndings);
-        let normalized_ending = if preserve_line_endings { "" } else { "\n" };
         let stderr_thread = std::thread::spawn(move || -> String {
             let mut raw_err = String::new();
             let mut capped = false;
-            for line in read_lines_lossy_with_endings(stderr, preserve_line_endings) {
-                if raw_err.len() + line.len() + normalized_ending.len() <= RAW_CAP {
+            for line in read_lines_lossy(stderr) {
+                if raw_err.len() + line.len() < RAW_CAP {
                     raw_err.push_str(&line);
-                    raw_err.push_str(normalized_ending);
+                    raw_err.push('\n');
                 } else if !capped {
                     capped = true;
                 }
@@ -538,11 +529,11 @@ pub fn run_streaming(
                         Ok(_) => {}
                     }
                 }
-                FilterMode::CaptureOnly | FilterMode::CaptureWithLineEndings => {
-                    for line in read_lines_lossy_with_endings(stdout, preserve_line_endings) {
-                        if raw_stdout.len() + line.len() + normalized_ending.len() <= RAW_CAP {
+                FilterMode::CaptureOnly => {
+                    for line in read_lines_lossy(stdout) {
+                        if raw_stdout.len() + line.len() < RAW_CAP {
                             raw_stdout.push_str(&line);
-                            raw_stdout.push_str(normalized_ending);
+                            raw_stdout.push('\n');
                         } else if !capped_out {
                             capped_out = true;
                             eprintln!(
@@ -604,6 +595,124 @@ pub fn run_streaming(
         tee_handled,
         raw_bytes,
         filtered_bytes,
+    })
+}
+
+pub struct ExactCapture {
+    pub stdout: CapturedBytes,
+    pub stderr: CapturedBytes,
+    pub exit_code: i32,
+}
+
+impl ExactCapture {
+    pub fn replay(&mut self) -> Result<()> {
+        let parallel = (self.stdout.is_spooled() || self.stderr.is_spooled())
+            && self.stdout.total_bytes != 0
+            && self.stderr.total_bytes != 0;
+        if parallel {
+            // A consumer may drain either stream first. Keep an oversized
+            // stream from blocking delivery of the other one.
+            let (stdout, stderr) = std::thread::scope(|scope| {
+                let stderr = scope.spawn(|| self.stderr.write_to(io::stderr()));
+                let stdout = self.stdout.write_to(io::stdout());
+                (stdout, stderr.join())
+            });
+            stdout.context("Failed to forward stdout")?;
+            stderr
+                .map_err(|_| anyhow::anyhow!("stderr writer thread panicked"))?
+                .context("Failed to forward stderr")?;
+        } else {
+            self.stdout
+                .write_to(io::stdout())
+                .context("Failed to forward stdout")?;
+            self.stderr
+                .write_to(io::stderr())
+                .context("Failed to forward stderr")?;
+        }
+        Ok(())
+    }
+
+    pub fn reader(&mut self) -> io::Result<impl Read + '_> {
+        Ok(self.stdout.reader()?.chain(self.stderr.reader()?))
+    }
+}
+
+pub struct CapturedBytes {
+    pub total_bytes: usize,
+    data: SpooledData,
+}
+
+impl CapturedBytes {
+    pub fn text(&self) -> Option<&str> {
+        match &self.data {
+            SpooledData::InMemory(buffer) => std::str::from_utf8(buffer.get_ref()).ok(),
+            SpooledData::OnDisk(_) => None,
+        }
+    }
+
+    fn is_spooled(&self) -> bool {
+        matches!(&self.data, SpooledData::OnDisk(_))
+    }
+
+    fn reader(&mut self) -> io::Result<&mut dyn Read> {
+        match &mut self.data {
+            SpooledData::InMemory(buffer) => {
+                buffer.set_position(0);
+                Ok(buffer)
+            }
+            SpooledData::OnDisk(file) => {
+                file.rewind()?;
+                Ok(file)
+            }
+        }
+    }
+
+    fn write_to(&mut self, mut output: impl Write) -> io::Result<()> {
+        match io::copy(self.reader()?, &mut output).and_then(|_| output.flush()) {
+            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+            result => result,
+        }
+    }
+}
+
+// Spill oversized streams to an anonymous file. Do not write to the parent's
+// streams here: a blocked reader must not prevent the child from making progress.
+fn capture_exact_stream(mut reader: impl Read) -> io::Result<CapturedBytes> {
+    let mut spool = tempfile::spooled_tempfile(RAW_CAP);
+    let total_bytes = io::copy(&mut reader, &mut spool)?;
+    Ok(CapturedBytes {
+        total_bytes: usize::try_from(total_bytes).unwrap_or(usize::MAX),
+        data: spool.into_inner(),
+    })
+}
+
+/// Capture the original bytes of both streams, without decoding or rewriting
+/// line endings. Only captures that fit in memory can reach the text filter.
+pub fn exec_capture_exact(cmd: &mut Command, inherit_stdin: bool) -> Result<ExactCapture> {
+    let mut child = cmd
+        .stdin(if inherit_stdin {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Failed to spawn process")?;
+    let stdout = child.stdout.take().context("No child stdout handle")?;
+    let stderr = child.stderr.take().context("No child stderr handle")?;
+    let (stdout, stderr) = std::thread::scope(|scope| {
+        let stderr = scope.spawn(|| capture_exact_stream(stderr));
+        let stdout = capture_exact_stream(stdout);
+        (stdout, stderr.join())
+    });
+    let status = child.wait().context("Failed to wait for child")?;
+    Ok(ExactCapture {
+        stdout: stdout.context("Failed to capture stdout")?,
+        stderr: stderr
+            .map_err(|_| anyhow::anyhow!("stderr reader thread panicked"))?
+            .context("Failed to capture stderr")?,
+        exit_code: status_to_exit_code(status),
     })
 }
 

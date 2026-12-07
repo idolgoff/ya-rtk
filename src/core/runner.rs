@@ -50,9 +50,8 @@ pub struct RunOptions<'a> {
     pub source_hint: Option<fn(&str, &crate::core::tee::SavedOutput) -> String>,
     pub filter_stdout_only: bool,
     pub skip_filter_on_failure: bool,
-    pub passthrough_on_stderr: bool,
+    pub capture_exact_output: bool,
     pub no_trailing_newline: bool,
-    pub preserve_line_endings: bool,
     /// Forward rtk's own stdin to the child process. Needed for commands that
     /// can read from a pipe (e.g. `cat file | rtk wc`); without it the child
     /// gets an empty stdin and reports zero.
@@ -95,19 +94,15 @@ impl<'a> RunOptions<'a> {
         self
     }
 
-    /// Keep a captured command's stdout and stderr separate when it emits diagnostics.
-    pub fn passthrough_on_stderr(mut self) -> Self {
-        self.passthrough_on_stderr = true;
+    /// Only filter complete UTF-8 stdout from a command with no stderr.
+    /// Forward all other output byte-for-byte on the original streams.
+    pub fn capture_exact_output(mut self) -> Self {
+        self.capture_exact_output = true;
         self
     }
 
     pub fn no_trailing_newline(mut self) -> Self {
         self.no_trailing_newline = true;
-        self
-    }
-
-    pub fn preserve_line_endings(mut self) -> Self {
-        self.preserve_line_endings = true;
         self
     }
 
@@ -138,38 +133,59 @@ fn run_captured_filter<F>(
 where
     F: Fn(&str, i32) -> String,
 {
-    let stdin_mode = if opts.inherit_stdin {
-        StdinMode::Inherit
+    let mut exact;
+    let normalized;
+    let rtk_label = format!("rtk {}", cmd_label);
+    let (exit_code, raw, raw_stdout) = if opts.capture_exact_output {
+        exact = stream::exec_capture_exact(&mut cmd, opts.inherit_stdin)
+            .with_context(|| format!("Failed to run {}", tool_name))?;
+        let exit_code = exact.exit_code;
+        let skip_on_failure = opts.skip_filter_on_failure && exit_code != 0;
+        let filter_input = exact
+            .stdout
+            .text()
+            .filter(|_| !skip_on_failure && exact.stderr.total_bytes == 0);
+        if let Some(stdout) = filter_input {
+            (exit_code, stdout, stdout)
+        } else {
+            exact.replay()?;
+            let raw_bytes = exact
+                .stdout
+                .total_bytes
+                .saturating_add(exact.stderr.total_bytes);
+            if let Some(label) = opts.tee_label.filter(|_| !skip_on_failure) {
+                if let Ok(reader) = exact.reader() {
+                    crate::core::tee::tee_raw_bytes(reader, raw_bytes, label, exit_code);
+                }
+            }
+            timer.track_bytes(cmd_label, &rtk_label, raw_bytes, raw_bytes);
+            return Ok(exit_code);
+        }
     } else {
-        StdinMode::Null
+        let stdin_mode = if opts.inherit_stdin {
+            StdinMode::Inherit
+        } else {
+            StdinMode::Null
+        };
+        normalized = stream::run_streaming(&mut cmd, stdin_mode, FilterMode::CaptureOnly)
+            .with_context(|| format!("Failed to run {}", tool_name))?;
+        let exit_code = normalized.exit_code;
+        if opts.skip_filter_on_failure && exit_code != 0 {
+            if !normalized.raw_stdout.trim().is_empty() {
+                print!("{}", normalized.raw_stdout);
+            }
+            if !normalized.raw_stderr.trim().is_empty() {
+                eprint!("{}", normalized.raw_stderr);
+            }
+            timer.track(cmd_label, &rtk_label, &normalized.raw, &normalized.raw);
+            return Ok(exit_code);
+        }
+        (
+            exit_code,
+            normalized.raw.as_str(),
+            normalized.raw_stdout.as_str(),
+        )
     };
-    let capture_mode = if opts.preserve_line_endings {
-        FilterMode::CaptureWithLineEndings
-    } else {
-        FilterMode::CaptureOnly
-    };
-    let result = stream::run_streaming(&mut cmd, stdin_mode, capture_mode)
-        .with_context(|| format!("Failed to run {}", tool_name))?;
-
-    let exit_code = result.exit_code;
-    let raw = &result.raw;
-    let raw_stdout = &result.raw_stdout;
-
-    let skip_on_failure = opts.skip_filter_on_failure && exit_code != 0;
-    if skip_on_failure || (opts.passthrough_on_stderr && !result.raw_stderr.is_empty()) {
-        if let Some(label) = opts.tee_label.filter(|_| !skip_on_failure) {
-            // Retain the normal raw log. Both streams are already being shown.
-            crate::core::tee::tee_raw(raw, label, exit_code);
-        }
-        if opts.passthrough_on_stderr || !result.raw_stdout.trim().is_empty() {
-            print!("{}", result.raw_stdout);
-        }
-        if opts.passthrough_on_stderr || !result.raw_stderr.trim().is_empty() {
-            eprint!("{}", result.raw_stderr);
-        }
-        timer.track(cmd_label, &format!("rtk {}", cmd_label), raw, raw);
-        return Ok(exit_code);
-    }
 
     let text_to_filter = if opts.filter_stdout_only {
         raw_stdout
@@ -178,28 +194,17 @@ where
     };
     let filtered = filter_fn(text_to_filter, exit_code);
 
-    let raw_for_tracking = if opts.filter_stdout_only {
-        raw_stdout
-    } else {
-        raw
-    };
-
     let hint = opts
         .tee_label
         .and_then(|label| crate::core::tee::tee_and_hint(raw, label, exit_code));
     let shown = emit_guarded_with_newline(
         &filtered,
         hint.as_deref(),
-        raw_for_tracking,
+        text_to_filter,
         !opts.no_trailing_newline,
     );
 
-    timer.track(
-        cmd_label,
-        &format!("rtk {}", cmd_label),
-        raw_for_tracking,
-        &shown,
-    );
+    timer.track(cmd_label, &rtk_label, text_to_filter, &shown);
     Ok(exit_code)
 }
 

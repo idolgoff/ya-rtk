@@ -6,6 +6,7 @@ use std::process::{Command, Output};
 fn isolated(command: &mut Command, dir: &Path) {
     command
         .current_dir(dir)
+        .env("PATH", dir)
         .env("HOME", dir)
         .env("APPDATA", dir)
         .env("LOCALAPPDATA", dir)
@@ -44,7 +45,10 @@ fn follow(dir: &Path, view: &str) -> String {
         .find_map(|line| line.strip_prefix("Next page: "))
         .expect("continuation command");
     let mut shell = if cfg!(windows) {
-        let mut shell = Command::new("powershell.exe");
+        let system_root = std::env::var_os("SystemRoot").expect("Windows system directory");
+        let mut shell = Command::new(
+            Path::new(&system_root).join("System32/WindowsPowerShell/v1.0/powershell.exe"),
+        );
         shell.args(["-NoProfile", "-NonInteractive", "-Command"]);
         shell.arg(format!(
             "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); {next}; exit $LASTEXITCODE"
@@ -56,10 +60,6 @@ fn follow(dir: &Path, view: &str) -> String {
         shell
     };
     isolated(&mut shell, dir);
-    let bin = Path::new(env!("CARGO_BIN_EXE_rtk")).parent().unwrap();
-    let inherited = std::env::var_os("PATH").unwrap_or_default();
-    let paths = std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&inherited));
-    shell.env("PATH", std::env::join_paths(paths).unwrap());
     successful(shell.output().unwrap())
 }
 
@@ -158,6 +158,16 @@ fn indexes_started_and_progress_with_unrecognized_fields_or_shapes() {
 fn follows_index_continuation_for_literal_paths() {
     let dir = tempfile::tempdir().unwrap();
     let path = Path::new("-- saved $name & 'notes’; 100%.jsonl");
+    let executable_name = if cfg!(windows) {
+        "rtk $name & 'binary’.exe"
+    } else {
+        "rtk $name & 'binary’"
+    };
+    let executable = dir.path().join(executable_name);
+    let original = env!("CARGO_BIN_EXE_rtk");
+    if fs::hard_link(original, &executable).is_err() {
+        fs::copy(original, &executable).unwrap();
+    }
     let mut fixture = String::new();
     for number in 1..=35 {
         fixture.push_str(&format!("native fragment {number}\n"));
@@ -165,7 +175,14 @@ fn follows_index_continuation_for_literal_paths() {
     fixture.push_str("{\"type\":\"fail\",\"text\":\"late failure\"}\n");
     fs::write(dir.path().join(path), fixture).unwrap();
 
-    let first = successful(reader(dir.path()).arg("--").arg(path).output().unwrap());
+    let invocation = if cfg!(unix) {
+        Path::new(".").join(executable_name)
+    } else {
+        executable
+    };
+    let mut launch = Command::new(invocation);
+    isolated(&mut launch, dir.path());
+    let first = successful(launch.args(["ya-log", "--"]).arg(path).output().unwrap());
     assert!(first.contains("page 1/3"));
     assert!(first.contains("line 36: fail | late failure"));
     assert!(first.contains("line 15: native | native fragment 15"));
@@ -180,6 +197,24 @@ fn follows_index_continuation_for_literal_paths() {
     assert!(third.contains("page 3/3"));
     assert!(third.contains("line 35: native | native fragment 35"));
     assert!(!third.contains("Next page:"));
+}
+
+#[test]
+fn puts_native_colored_failures_on_the_first_index_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.log");
+    let fixture = format!(
+        "{}  \x1b[31m[fail]\x1b[0m colored failure\n",
+        "ordinary output\n".repeat(16)
+    );
+    fs::write(&path, fixture).unwrap();
+
+    let first = successful(reader(dir.path()).arg(&path).output().unwrap());
+    assert!(first.contains("page 1/2"));
+    assert!(first.contains("line 17: native"), "{first}");
+    assert!(first.contains("colored failure"), "{first}");
+    assert!(!first.contains("line 16:"), "{first}");
+    assert!(follow(dir.path(), &first).contains("line 16: native"));
 }
 
 #[test]

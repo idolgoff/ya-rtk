@@ -1277,20 +1277,23 @@ mod tests {
         let finish = r#"{"type":"finished","exit_code":2,"category":"build_failed","counters":{},"advice":"more details"}"#;
         let raw = format!("{START}\n{messages}{error}\n{failure}\n{finish}");
         let result = read(&raw, Some(2));
+        let saved = Path::new("/tmp/raw.log");
+        let reader_note = saved_reader_note(saved).expect("command to open the saved log");
+        let budget = 600 + reader_note.len();
         let view = result
-            .render(700, Some(Path::new("/tmp/raw.log")))
+            .render(budget, Some(saved))
             .expect("bounded recoverable inventory");
-        assert!(view.len() <= 700);
+        assert!(view.len() <= budget);
         assert!(view.contains(r#""exit_code":2,"category":"build_failed""#));
         assert!(view.contains("Showing 3 diagnostics; 49 omitted"));
         assert!(view.contains("Final event and guidance: raw line 54"));
-        assert!(view.contains("rtk ya-log -- '/tmp/raw.log'"));
+        assert!(view.contains(&reader_note));
         assert!(view.contains(concat!(
             "fail [raw line 53] {}\nstructured failure\n",
             "message [raw line 52] {\"severity\":\"error\"}\nproducer error\n",
             "message [raw line 2] {\"severity\":\"info\"}\ninfo 0\n"
         )));
         assert!(!view.contains("info 1\n"));
-        assert!(result.render(700, None).is_none());
+        assert!(result.render(budget, None).is_none());
     }
 }
