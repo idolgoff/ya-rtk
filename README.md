@@ -171,11 +171,19 @@ rtk git pull                    # -> "ok 3 files +10 -2"
 rtk ya make -t path/to/tests    # Test envelope (fails + Logsdir, streamed)
 rtk ya test -F '*order*' -r path
 rtk ya make python -r           # Build progress collapsed
+rtk ya-log 'saved ya log.jsonl' # Index diagnostics from an existing log
+rtk ya-log 'saved ya log.jsonl' --line 42 --page 2
 rtk arc status                  # Compact like git status
 rtk arc log -n 20               # Oneline bias
 rtk arc diff                    # Tightened patch
 rtk arc show HEAD               # Compact commit + patch
 ```
+
+`rtk ya-log` lists up to 16 entries per index page, beginning with failures and
+final records. `--line` uses one-based physical line numbers in the saved file.
+It shows decoded multiline text and JSON fields, or the captured text for a
+native or malformed line. Use `--page` to continue the index or a long line.
+The printed continuation uses shell quoting for POSIX shells or PowerShell.
 
 ### GitHub CLI
 ```bash

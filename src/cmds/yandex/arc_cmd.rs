@@ -50,12 +50,20 @@ pub fn classify(args: &[String]) -> ArcKind {
 
 pub fn pipeline(args: &[String]) -> ArcPipeline {
     match classify(args) {
+        ArcKind::Status if status_output_mode_requested(args) => ArcPipeline::Passthrough,
         ArcKind::Status => ArcPipeline::StatusFiltered,
         ArcKind::Log => ArcPipeline::LogFiltered,
         ArcKind::Diff => ArcPipeline::DiffFiltered,
         ArcKind::Show => ArcPipeline::ShowFiltered,
         ArcKind::Other => ArcPipeline::Passthrough,
     }
+}
+
+fn status_output_mode_requested(args: &[String]) -> bool {
+    args.iter()
+        .skip(1)
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| arg.starts_with('-'))
 }
 
 fn build_arc_command(args: &[String]) -> Command {
@@ -69,6 +77,12 @@ fn build_arc_command(args: &[String]) -> Command {
 /// Tee + skip filter on non-zero exit (stderr-only errors stay intact).
 fn arc_filter_opts() -> runner::RunOptions<'static> {
     runner::RunOptions::with_tee("arc").early_exit_on_failure()
+}
+
+fn arc_status_filter_opts() -> runner::RunOptions<'static> {
+    arc_filter_opts()
+        .capture_exact_output()
+        .no_trailing_newline()
 }
 
 /// Inject `-n DEFAULT` for `arc log` when the user did not set a limit.
@@ -177,7 +191,7 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
             "arc",
             &args.join(" "),
             filter_arc_status_safe,
-            arc_filter_opts(),
+            arc_status_filter_opts(),
         ),
         ArcPipeline::LogFiltered => {
             let spawn_args = log_args_with_default_limit(args);
@@ -214,7 +228,12 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
 
 fn filter_arc_status_safe(raw: &str) -> String {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| filter_arc_status(raw))) {
-        Ok(s) => never_worse(raw, &s).to_string(),
+        Ok(mut filtered) => {
+            if filtered != raw && !filtered.is_empty() && !filtered.ends_with('\n') {
+                filtered.push('\n');
+            }
+            filtered
+        }
         Err(_) => {
             eprintln!("rtk: arc filter warning: panic in filter_arc_status; showing raw output");
             raw.to_string()
@@ -259,106 +278,132 @@ fn filter_arc_show_safe(raw: &str) -> String {
     }
 }
 
-/// Compact verbose `arc status` (strip hints; branch + short file lines).
+/// Compact verbose `arc status`, preserving native clean and unknown output.
 pub fn filter_arc_status(raw: &str) -> String {
     let stripped = strip_ansi_lite(raw);
-    if stripped.trim().is_empty() {
-        return String::new();
-    }
-
-    // Already short / porcelain-like: keep as-is minus empty lines.
-    if looks_like_short_status(&stripped) {
-        return stripped
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-    }
-
     let mut out: Vec<String> = Vec::new();
     let mut branch: Option<String> = None;
-    let mut ahead_behind = String::new();
+    let mut tracking: Option<String> = None;
     let mut section = StatusSection::None;
+    let mut section_has_entries = false;
+    let mut tracked_indent = None;
 
     for line in stripped.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if line.is_empty() || (trimmed.is_empty() && section != StatusSection::Untracked) {
             continue;
         }
-        if is_arc_hint(trimmed) {
-            continue;
-        }
-
-        if let Some(name) = trimmed.strip_prefix("On branch ") {
-            branch = Some(name.to_string());
-            continue;
-        }
-        if trimmed.starts_with("HEAD detached ") {
-            branch = Some(trimmed.to_string());
-            continue;
-        }
-        if trimmed.starts_with("Your branch is up-to-date") {
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("Your branch is ahead of ") {
-            if let Some(n) = extract_by_n_commits(rest) {
-                ahead_behind = format!(" [ahead {n}]");
-            }
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("Your branch is behind ") {
-            if let Some(n) = extract_by_n_commits(rest) {
-                ahead_behind.push_str(&format!(" [behind {n}]"));
-            }
+        if is_arc_status_advice(line, section) {
             continue;
         }
 
-        if trimmed.starts_with("Changes to be committed:") {
-            section = StatusSection::Staged;
+        if section == StatusSection::None && line == trimmed {
+            if let Some(name) = trimmed.strip_prefix("On branch ") {
+                branch = Some(name.to_string());
+                continue;
+            }
+            if trimmed.starts_with("HEAD detached ") {
+                branch = Some(trimmed.to_string());
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("Your branch is up-to-date with ") {
+                let Some(upstream) = rest.strip_prefix('\'').and_then(|s| s.strip_suffix("'."))
+                else {
+                    return raw.to_owned();
+                };
+                if upstream.is_empty() || tracking.is_some() {
+                    return raw.to_owned();
+                }
+                tracking = Some(format!(" [up-to-date '{upstream}']"));
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("Your branch is ahead of ") {
+                if let Some((upstream, n)) =
+                    extract_tracking_commits(rest).filter(|_| tracking.is_none())
+                {
+                    tracking = Some(format!(" [ahead {n} '{upstream}']"));
+                } else {
+                    return raw.to_owned();
+                }
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("Your branch is behind ") {
+                if let Some((upstream, n)) =
+                    extract_tracking_commits(rest).filter(|_| tracking.is_none())
+                {
+                    tracking = Some(format!(" [behind {n} '{upstream}']"));
+                } else {
+                    return raw.to_owned();
+                }
+                continue;
+            }
+        }
+
+        let next_section = match line {
+            "Changes to be committed:" => Some(StatusSection::Staged),
+            "Changes not staged for commit:" => Some(StatusSection::Unstaged),
+            "Untracked files:" => Some(StatusSection::Untracked),
+            "Unmerged paths:" => Some(StatusSection::Unmerged),
+            _ => None,
+        };
+        if let Some(next_section) = next_section {
+            if section != StatusSection::None && !section_has_entries {
+                return raw.to_owned();
+            }
+            section = next_section;
+            section_has_entries = false;
             continue;
         }
-        if trimmed.starts_with("Changes not staged for commit:") {
-            section = StatusSection::Unstaged;
-            continue;
+        if line == "nothing to commit, working tree clean"
+            || line == "nothing to commit, working directory clean"
+        {
+            return raw.to_owned();
         }
-        if trimmed.starts_with("Untracked files:") {
-            section = StatusSection::Untracked;
-            continue;
-        }
-        if trimmed.starts_with("Unmerged paths:") {
-            section = StatusSection::Unmerged;
-            continue;
-        }
-        if trimmed.contains("nothing to commit") && trimmed.contains("working tree clean") {
+        if is_arc_status_footer(line, section) {
+            if !section_has_entries {
+                return raw.to_owned();
+            }
             section = StatusSection::None;
             continue;
         }
-        if trimmed.starts_with("nothing added to commit") {
-            continue;
-        }
 
-        if let Some(entry) = parse_status_entry(trimmed, section) {
-            out.push(entry);
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        if matches!(
+            section,
+            StatusSection::Staged | StatusSection::Unstaged | StatusSection::Unmerged
+        ) {
+            if tracked_indent.is_some_and(|previous| previous != indent) {
+                return raw.to_owned();
+            }
+            tracked_indent = Some(indent);
         }
+        if let Some(entry) = parse_status_entry(line, section, indent) {
+            out.push(entry);
+            section_has_entries = true;
+        } else {
+            return raw.to_owned();
+        }
+    }
+
+    // Unknown native status output and empty status sections may hide state we
+    // cannot safely represent. Preserve the original output byte-for-byte.
+    if (section != StatusSection::None && !section_has_entries)
+        || out.is_empty()
+        || (tracking.is_some() && branch.is_none())
+    {
+        return raw.to_string();
     }
 
     let mut result = Vec::new();
     if let Some(b) = branch {
-        result.push(format!("* {b}{ahead_behind}"));
+        result.push(format!("* {b}{}", tracking.unwrap_or_default()));
     }
     result.extend(out);
 
-    if result.is_empty() {
-        "clean — nothing to commit".to_string()
-    } else if result.len() == 1 && result[0].starts_with('*') {
-        result.push("clean — nothing to commit".to_string());
-        result.join("\n")
-    } else {
-        result.join("\n")
-    }
+    result.join("\n")
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum StatusSection {
     None,
     Staged,
@@ -367,95 +412,78 @@ enum StatusSection {
     Unmerged,
 }
 
-fn looks_like_short_status(raw: &str) -> bool {
-    let mut saw_line = false;
-    for line in raw.lines() {
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        saw_line = true;
-        if t.starts_with("On branch ")
-            || t.starts_with("Changes ")
-            || t.starts_with("Untracked ")
-            || t.starts_with("Your branch ")
-        {
-            return false;
-        }
-        // `?? path`, ` M path`, `M  path`, etc.
-        if t.len() >= 2 {
-            continue;
-        }
+fn is_arc_status_advice(line: &str, section: StatusSection) -> bool {
+    if section == StatusSection::None || !line.starts_with("  (use \"") || line.starts_with("    ") {
         return false;
     }
-    saw_line
+
+    let advice = line[2..].trim_end();
+    (advice.starts_with("(use \"arc ") || advice.starts_with("(use \"git "))
+        && advice.ends_with(')')
 }
 
-fn is_arc_hint(line: &str) -> bool {
-    line.starts_with("(use \"arc")
-        || line.starts_with("(use \"git")
-        || line.contains("(use \"arc ")
-        || line.contains("(use \"arc\"")
-}
+fn is_arc_status_footer(line: &str, section: StatusSection) -> bool {
+    if line != line.trim() {
+        return false;
+    }
 
-fn extract_by_n_commits(rest: &str) -> Option<usize> {
-    // "'ref' by N commits." / "'ref' by N commit."
-    let by = rest.find(" by ")?;
-    let after = &rest[by + 4..];
-    let n: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-    n.parse().ok()
-}
-
-fn parse_status_entry(trimmed: &str, section: StatusSection) -> Option<String> {
-    let path = match section {
+    match section {
         StatusSection::Untracked => {
-            // Indented path only (already trimmed → path)
-            if trimmed.contains(':') && !trimmed.contains('/') {
-                return None;
-            }
-            Some(trimmed.to_string())
-        }
-        StatusSection::Staged | StatusSection::Unstaged | StatusSection::Unmerged => {
-            // "modified:   path", "new file:   path", "both modified:   path"
-            if let Some(idx) = trimmed.find(':') {
-                let path = trimmed[idx + 1..].trim();
-                if path.is_empty() {
-                    None
-                } else {
-                    Some(path.to_string())
-                }
-            } else {
-                None
-            }
-        }
-        StatusSection::None => None,
-    }?;
-
-    let code = match section {
-        StatusSection::Staged => {
-            if trimmed.starts_with("new file") || trimmed.starts_with("added") {
-                "A "
-            } else if trimmed.starts_with("deleted") {
-                "D "
-            } else if trimmed.starts_with("renamed") {
-                "R "
-            } else {
-                "M "
-            }
+            line == "nothing added to commit but untracked files present (use \"arc add\" to track)"
         }
         StatusSection::Unstaged => {
-            if trimmed.starts_with("deleted") {
-                " D"
-            } else {
-                " M"
-            }
+            line == "no changes added to commit (use \"arc add\" and/or \"arc commit -a\")"
         }
-        StatusSection::Untracked => "??",
-        StatusSection::Unmerged => "UU",
-        StatusSection::None => return None,
+        StatusSection::None | StatusSection::Staged | StatusSection::Unmerged => false,
+    }
+}
+
+fn extract_tracking_commits(rest: &str) -> Option<(&str, usize)> {
+    // "'ref' by N commits." / "'ref' by N commit."
+    let by = rest.find(" by ")?;
+    let upstream = rest[..by].strip_prefix('\'')?.strip_suffix('\'')?;
+    if upstream.is_empty() {
+        return None;
+    }
+    let after = &rest[by + 4..];
+    let n: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let suffix = &after[n.len()..];
+    if suffix != " commit." && suffix != " commits." {
+        return None;
+    }
+    Some((upstream, n.parse().ok()?))
+}
+
+fn parse_status_entry(line: &str, section: StatusSection, indent: usize) -> Option<String> {
+    if section == StatusSection::Untracked {
+        let path = line.strip_prefix("    ")?;
+        return (!path.is_empty()).then(|| format!("?? {path}"));
+    }
+
+    let (label, raw_path) = line[indent..].split_once(':')?;
+    let code = match (section, label) {
+        (StatusSection::Staged, "modified") => "M ",
+        (StatusSection::Staged, "new file") => "A ",
+        (StatusSection::Staged, "deleted") => "D ",
+        (StatusSection::Staged, "renamed") => "R ",
+        (StatusSection::Unstaged, "modified") => " M",
+        (StatusSection::Unstaged, "deleted") => " D",
+        (StatusSection::Unstaged, "new file") => " A",
+        (StatusSection::Unstaged, "renamed") => " R",
+        (StatusSection::Unmerged, "both modified") => "UU",
+        _ => return None,
     };
 
-    Some(format!("{code} {path}"))
+    // The two native layouts use different fixed-width prefixes. Any spaces
+    // after the full prefix belong to the filename, including in conflict rows.
+    let padding = match (indent, label) {
+        (5, "modified" | "new file") | (8, "deleted") => "    ",
+        (5, "deleted" | "renamed") => "     ",
+        (5, "both modified") | (8, "modified" | "new file") => "   ",
+        _ => return None,
+    };
+    let path = raw_path.strip_prefix(padding)?;
+    (!path.is_empty()).then(|| format!("{code} {path}"))
 }
 
 /// Cap / oneline-bias for verbose `arc log` (or light truncate when already `--oneline`).
@@ -867,6 +895,30 @@ mod tests {
             pipeline(&["info".into()]),
             ArcPipeline::Passthrough
         );
+        for flag in [
+            "--short",
+            "-s",
+            "--json",
+            "-z",
+            "--porcelain",
+            "--porcelain=v2",
+            "--format=json",
+        ] {
+            assert_eq!(
+                pipeline(&["status".into(), flag.into()]),
+                ArcPipeline::Passthrough,
+                "explicit status output mode {flag} must stay native"
+            );
+        }
+        assert_eq!(
+            pipeline(&["status".into(), "--".into(), "--short".into()]),
+            ArcPipeline::StatusFiltered,
+            "options after -- are path arguments, not output modes"
+        );
+        assert_eq!(
+            pipeline(&["status".into(), "-sz".into()]),
+            ArcPipeline::Passthrough
+        );
     }
 
     #[test]
@@ -918,16 +970,174 @@ mod tests {
     #[test]
     fn status_short_passthrough() {
         let raw = "?? billing/yandex_pay_plus/progress.md\n";
-        let out = filter_arc_status(raw);
-        assert_eq!(out, "?? billing/yandex_pay_plus/progress.md");
+        assert_eq!(filter_arc_status(raw), raw);
     }
 
     #[test]
-    fn status_clean_shape() {
-        let raw = "On branch trunk\nnothing to commit, working tree clean\n";
+    fn status_preserves_native_clean_output_with_tracking() {
+        for raw in [
+            "On branch trunk\nYour branch is up-to-date with 'arcadia/users/me/trunk'.\nnothing to commit, working tree clean\n",
+            "On branch trunk\nYour branch is up-to-date with 'arcadia/users/me/trunk'.\nnothing to commit, working directory clean\n",
+            "On branch trunk\nYour branch is up-to-date with 'arcadia/users/me/trunk'.\nnothing to commit, working directory clean",
+        ] {
+            assert_eq!(filter_arc_status(raw), raw);
+        }
+    }
+
+    #[test]
+    fn status_preserves_unknown_and_rebase_preambles_with_changes() {
+        for raw in [
+            "On branch feat/example\n'origin/trunk' have 2 more commits than your branch.\nYour branch can be fast-forwarded.\n(use \"arc pull\" to update your local branch)\nUntracked files:\n  path/new.txt\n",
+            "On branch feat/example\nYou are currently rebasing branch 'feat/example' on 'trunk'.\nChanges to be committed:\n  modified:   path/changed.txt\n",
+            "On branch feat/example\nYour branch is behind 'origin/trunk' by 2 commits and can be fast-forwarded.\nUntracked files:\n    path/new.txt\n",
+        ] {
+            assert_eq!(filter_arc_status(raw), raw, "must preserve unknown preamble: {raw:?}");
+        }
+    }
+
+    #[test]
+    fn status_compacts_recognized_git_tracking_with_dirty_paths() {
+        let raw = "On branch feat/example\nYour branch is behind 'origin/trunk' by 1 commit.\nUntracked files:\n    path/new.txt\n";
         let out = filter_arc_status(raw);
-        assert!(out.contains("* trunk"), "{out}");
-        assert!(out.contains("clean"), "{out}");
+        assert!(
+            out.contains("* feat/example [behind 1 'origin/trunk']"),
+            "{out}"
+        );
+        assert!(out.contains("?? path/new.txt"), "{out}");
+    }
+
+    #[test]
+    fn status_keeps_distinct_upstreams_and_tracking_states() {
+        for (description, expected) in [
+            (
+                "up-to-date with 'arcadia/users/alice/topic'.",
+                "[up-to-date 'arcadia/users/alice/topic']",
+            ),
+            (
+                "up-to-date with 'arcadia/users/bob/topic'.",
+                "[up-to-date 'arcadia/users/bob/topic']",
+            ),
+            (
+                "ahead of 'origin/first' by 2 commits.",
+                "[ahead 2 'origin/first']",
+            ),
+            (
+                "behind 'origin/second' by 1 commit.",
+                "[behind 1 'origin/second']",
+            ),
+        ] {
+            let raw = format!(
+                "On branch topic\nYour branch is {description}\nUntracked files:\n    new.txt\n"
+            );
+            let out = filter_arc_status(&raw);
+            assert!(out.contains(expected), "{out}");
+            assert!(out.contains("?? new.txt"), "{out}");
+        }
+    }
+
+    #[test]
+    fn status_preserves_ambiguous_tracking_preambles() {
+        for preamble in [
+            "Your branch is up-to-date with ''.\n",
+            "Your branch is ahead of origin/trunk by 2 commits.\n",
+            "Your branch is up-to-date with 'first'.\nYour branch is behind 'second' by 1 commit.\n",
+        ] {
+            let raw = format!("On branch topic\n{preamble}Untracked files:\n    new.txt\n");
+            assert_eq!(filter_arc_status(&raw), raw);
+        }
+    }
+
+    #[test]
+    fn status_does_not_infer_clean_from_branch_only_or_partial_header() {
+        let branch_only = "On branch feat/example\n";
+        assert_eq!(filter_arc_status(branch_only), branch_only);
+
+        let partial = "On branch feat/example\nChanges not staged for commit:\nUntracked files:\nnothing to commit, working directory clean\n";
+        assert_eq!(filter_arc_status(partial), partial);
+    }
+
+    #[test]
+    fn status_preserves_unknown_warnings_and_indented_clean_named_file() {
+        for raw in [
+            "On branch feat/example\nUntracked files:\n    path/new.txt\nwarning: fetch failed (use \"arc fetch\" to update refs)\n",
+            "On branch feat/example\nChanges not staged for commit:\n        modified: path/file.txt\nwarning: status metadata incomplete\n",
+            "On branch feat/example\nUnmerged paths:\n     copied:   path/file.txt\n",
+        ] {
+            assert_eq!(filter_arc_status(raw), raw);
+        }
+
+        let filename = "On branch feat/example\nUntracked files:\n    nothing to commit, working directory clean\n";
+        assert!(filter_arc_status(filename).contains("?? nothing to commit, working directory clean"));
+
+        let advice_named_file = "On branch feat/example\nUntracked files:\n    (use \"arc add filename\")\n";
+        assert!(filter_arc_status(advice_named_file).contains("?? (use \"arc add filename\")"));
+    }
+
+    #[test]
+    fn status_five_space_layout_preserves_filenames_and_conflicts() {
+        let raw = concat!(
+            "On branch topic\n",
+            "Changes to be committed:\n",
+            "     new file:     leading and trailing \n",
+            "     renamed:     src -> dst\n",
+            "Changes not staged for commit:\n",
+            "     modified:    ordinary\n",
+            "     deleted:      leading deleted \n",
+            "Unmerged paths:\n",
+            "     both modified:    conflict \n",
+            "Untracked files:\n",
+            "     untracked \n",
+            "      \n",
+        );
+        assert_eq!(
+            filter_arc_status(raw),
+            "* topic\nA   leading and trailing \nR  src -> dst\n M ordinary\n D  leading deleted \nUU  conflict \n??  untracked \n??   "
+        );
+    }
+
+    #[test]
+    fn status_eight_space_layout_preserves_filenames() {
+        let raw = concat!(
+            "On branch topic\n",
+            "Changes to be committed:\n",
+            "        new file:    leading and trailing \n",
+            "Changes not staged for commit:\n",
+            "        modified:   ordinary\n",
+            "        deleted:     leading deleted \n",
+        );
+        assert_eq!(
+            filter_arc_status(raw),
+            "* topic\nA   leading and trailing \n M ordinary\n D  leading deleted "
+        );
+    }
+
+    #[test]
+    fn status_preserves_unrecognized_or_mixed_layouts() {
+        for raw in [
+            "On branch topic\nChanges not staged for commit:\n     modified:   file",
+            "On branch topic\nChanges not staged for commit:\n        modified:  file\n",
+            "On branch topic\nChanges not staged for commit:\n      modified:    file\n",
+            "On branch topic\nChanges not staged for commit:\n     modified:    file\n        deleted:    other\n",
+            "On branch topic\nUnmerged paths:\n     both modified:  conflict\n",
+            "On branch topic\nUnmerged paths:\n        both modified:   conflict\n",
+        ] {
+            assert_eq!(filter_arc_status(raw), raw);
+        }
+    }
+
+    #[test]
+    fn status_keeps_native_clean_output_in_pipe_filter() {
+        let raw = "On branch trunk\nYour branch is up-to-date with 'arcadia/users/me/trunk'.\nnothing to commit, working directory clean\n";
+        let filter = crate::cmds::system::pipe_cmd::resolve_filter("arc-status").unwrap();
+        assert_eq!(filter(raw), raw);
+    }
+
+    #[test]
+    fn status_compacts_known_unstaged_footer() {
+        let raw = "On branch feat/example\nChanges not staged for commit:\n        modified:   path/file.txt\nno changes added to commit (use \"arc add\" and/or \"arc commit -a\")\n";
+        let out = filter_arc_status(raw);
+        assert!(out.contains(" M path/file.txt"), "{out}");
+        assert!(!out.contains("no changes added to commit"), "{out}");
     }
 
     #[test]
