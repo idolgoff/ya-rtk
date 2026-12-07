@@ -606,12 +606,9 @@ pub struct ExactCapture {
 
 impl ExactCapture {
     pub fn replay(&mut self) -> Result<()> {
-        let parallel = (self.stdout.is_spooled() || self.stderr.is_spooled())
-            && self.stdout.total_bytes != 0
-            && self.stderr.total_bytes != 0;
-        if parallel {
-            // A consumer may drain either stream first. Keep an oversized
-            // stream from blocking delivery of the other one.
+        if self.stdout.total_bytes != 0 && self.stderr.total_bytes != 0 {
+            // A consumer may drain either stream first. Even an in-memory
+            // capture can fill a pipe, so replay both streams independently.
             let (stdout, stderr) = std::thread::scope(|scope| {
                 let stderr = scope.spawn(|| self.stderr.write_to(io::stderr()));
                 let stdout = self.stdout.write_to(io::stdout());
@@ -648,10 +645,6 @@ impl CapturedBytes {
             SpooledData::InMemory(buffer) => std::str::from_utf8(buffer.get_ref()).ok(),
             SpooledData::OnDisk(_) => None,
         }
-    }
-
-    fn is_spooled(&self) -> bool {
-        matches!(&self.data, SpooledData::OnDisk(_))
     }
 
     fn reader(&mut self) -> io::Result<&mut dyn Read> {
