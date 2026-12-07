@@ -149,13 +149,17 @@ where
             (exit_code, stdout, stdout)
         } else {
             exact.replay()?;
-            let raw_bytes = exact
-                .stdout
-                .total_bytes
-                .saturating_add(exact.stderr.total_bytes);
+            let stdout_bytes = exact.stdout.total_bytes;
+            let raw_bytes = stdout_bytes.saturating_add(exact.stderr.total_bytes);
             if let Some(label) = opts.tee_label.filter(|_| !skip_on_failure) {
                 if let Ok(reader) = exact.reader() {
-                    crate::core::tee::tee_raw_bytes(reader, raw_bytes, label, exit_code);
+                    crate::core::tee::tee_raw_bytes(
+                        reader,
+                        stdout_bytes,
+                        raw_bytes,
+                        label,
+                        exit_code,
+                    );
                 }
             }
             timer.track_bytes(cmd_label, &rtk_label, raw_bytes, raw_bytes);

@@ -361,6 +361,62 @@ mod unix {
     }
 
     #[test]
+    fn arc_status_stderr_tee_truncates_text_at_a_character_boundary() {
+        const LIMIT: usize = 1024 * 1024;
+        let mut text = vec![b'a'; LIMIT - 1];
+        text.extend_from_slice("я".as_bytes());
+        // Exercise the same limit when the capture has spilled to disk.
+        text.resize(11 * LIMIT, b'b');
+        let mut binary = text.clone();
+        binary.push(0xff);
+        let marker = b"\n\n--- truncated at 1048576 bytes ---";
+
+        for (case, stdout, stderr, retained) in [
+            (
+                "stdout",
+                &text[..LIMIT + 1],
+                b"warning".as_slice(),
+                LIMIT - 1,
+            ),
+            ("stderr", &text[..8], &text[8..], LIMIT - 1),
+            ("binary", binary.as_slice(), b"warning".as_slice(), LIMIT),
+            (
+                "split across streams",
+                &text[..LIMIT],
+                &text[LIMIT..LIMIT + 1],
+                LIMIT,
+            ),
+        ] {
+            let dir = tempdir().expect("temp dir");
+            let output = run_rtk_fixture(
+                dir.path(),
+                &["arc", "status"],
+                None,
+                stdout,
+                stderr,
+                0,
+                true,
+            );
+            assert!(output.status.success(), "{case}");
+            assert!(output.stdout == stdout && output.stderr == stderr, "{case}");
+            let entry = fs::read_dir(dir.path().join("tee"))
+                .expect("tee directory")
+                .next()
+                .expect("tee log")
+                .expect("directory entry");
+            let saved = fs::read(entry.path()).expect("read tee capture");
+            let prefix = saved
+                .strip_suffix(marker.as_slice())
+                .expect("truncation marker");
+            assert!(
+                prefix == &text[..retained],
+                "{case}: saved {} bytes",
+                prefix.len()
+            );
+        }
+    }
+
+    #[test]
     fn arc_status_pipe_filter_preserves_native_clean_output() {
         let raw = "On branch trunk\nYour branch is up-to-date with 'arcadia/users/me/trunk'.\nnothing to commit, working directory clean\n";
         let output = run_rtk(&["pipe", "-f", "arc-status"], Some(raw), "", "");

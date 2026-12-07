@@ -2,7 +2,7 @@
 
 use super::constants::RTK_DATA_DIR;
 use crate::core::config::Config;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 /// Minimum output size to tee (smaller outputs don't need recovery)
@@ -192,7 +192,7 @@ fn prepare_tee_file(
     let retained = raw.floor_char_boundary(raw.len().min(max_file_size));
     prepare_tee_prefix(
         &raw.as_bytes()[..retained],
-        retained,
+        TeePrefix::Text(retained),
         raw.len(),
         command_slug,
         tee_dir,
@@ -201,9 +201,14 @@ fn prepare_tee_file(
     )
 }
 
+enum TeePrefix {
+    Text(usize),
+    Raw { stdout_len: usize },
+}
+
 fn prepare_tee_prefix(
-    input: impl Read,
-    retained_bytes: usize,
+    mut input: impl Read,
+    prefix: TeePrefix,
     raw_len: usize,
     command_slug: &str,
     tee_dir: &std::path::Path,
@@ -229,10 +234,27 @@ fn prepare_tee_prefix(
         .tempfile_in(&tee_dir)
         .ok()?;
 
-    let written = io::copy(&mut input.take(retained_bytes as u64), &mut file).ok()?;
-    if written != retained_bytes as u64 {
+    let limit = match prefix {
+        TeePrefix::Text(retained) => retained,
+        TeePrefix::Raw { .. } => raw_len.min(truncation_limit),
+    };
+    let written = io::copy(&mut input.by_ref().take(limit as u64), &mut file).ok()?;
+    if written != limit as u64 {
         return None;
     }
+    let retained_bytes = match prefix {
+        TeePrefix::Raw { stdout_len } if raw_len > limit => {
+            let retained = utf8_file_boundary(file.as_file_mut(), input, limit, stdout_len).ok()?;
+            if retained < limit {
+                file.as_file().set_len(retained as u64).ok()?;
+            }
+            file.as_file_mut()
+                .seek(SeekFrom::Start(retained as u64))
+                .ok()?;
+            retained
+        }
+        _ => limit,
+    };
     let truncated = raw_len > retained_bytes;
     if truncated {
         write!(file, "\n\n--- truncated at {} bytes ---", truncation_limit).ok()?;
@@ -249,15 +271,67 @@ fn prepare_tee_prefix(
     })
 }
 
+// Only inspect the rest of the capture if the cutoff might have split a code
+// point. Validate each stream to keep binary prefixes exact even when the bytes
+// near the cutoff look like valid UTF-8.
+fn utf8_file_boundary(
+    file: &mut std::fs::File,
+    rest: impl Read,
+    limit: usize,
+    stdout_len: usize,
+) -> io::Result<usize> {
+    let mut tail = [0; 3];
+    let tail_len = tail.len().min(limit);
+    let tail = &mut tail[..tail_len];
+    file.seek(SeekFrom::Start((limit - tail.len()) as u64))?;
+    file.read_exact(tail)?;
+    let Some(start) = tail.iter().rposition(|byte| !matches!(*byte, 0x80..=0xbf)) else {
+        return Ok(limit);
+    };
+    let last = &tail[start..];
+    if std::str::from_utf8(last).is_err_and(|error| error.error_len().is_none()) {
+        file.rewind()?;
+        let mut transcript = file.take(limit as u64).chain(rest);
+        if is_utf8(transcript.by_ref().take(stdout_len as u64))? && is_utf8(transcript)? {
+            return Ok(limit - last.len());
+        }
+    }
+    Ok(limit)
+}
+
+fn is_utf8(mut input: impl Read) -> io::Result<bool> {
+    let mut buffer = [0; 8192];
+    let mut pending = 0;
+    loop {
+        let len = match input.read(&mut buffer[pending..]) {
+            Ok(0) => return Ok(pending == 0),
+            Ok(n) => pending + n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        match std::str::from_utf8(&buffer[..len]) {
+            Ok(_) => pending = 0,
+            Err(error) if error.error_len().is_none() => {
+                let start = error.valid_up_to();
+                buffer.copy_within(start..len, 0);
+                pending = len - start;
+            }
+            Err(_) => return Ok(false),
+        }
+    }
+}
+
 /// Write raw output to tee file if conditions are met.
 /// Returns file path on success, None if skipped/failed.
 pub fn tee_raw(raw: &str, command_slug: &str, exit_code: i32) -> Option<PathBuf> {
     tee_saved(raw, command_slug, exit_code).map(|saved| saved.path)
 }
 
-/// Save a byte-for-byte prefix of a command whose output was already forwarded.
+/// Save the output of a command whose bytes were already forwarded.
+/// When the log limit splits a UTF-8 character, round down for text captures.
 pub fn tee_raw_bytes(
     input: impl Read,
+    stdout_len: usize,
     raw_len: usize,
     command_slug: &str,
     exit_code: i32,
@@ -265,7 +339,7 @@ pub fn tee_raw_bytes(
     let (tee_dir, config) = tee_destination(raw_len, exit_code)?;
     prepare_tee_prefix(
         input,
-        raw_len.min(config.max_file_size),
+        TeePrefix::Raw { stdout_len },
         raw_len,
         command_slug,
         &tee_dir,
