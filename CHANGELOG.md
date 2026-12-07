@@ -5,6 +5,19 @@ All notable changes to rtk (Rust Token Killer) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.44.0](https://github.com/idolgoff/ya-rtk/compare/v0.43.0...v0.44.0) (2026-12-07)
+
+### Features
+
+* **ya:** group repeated warnings in successful runs while preserving target and source-line references; prioritize failures and errors and preview long test stderr when the full log is available ([#5](https://github.com/idolgoff/ya-rtk/pull/5)).
+* **ya:** add `rtk ya-log` to browse saved diagnostics and recover individual records by physical line and page ([#5](https://github.com/idolgoff/ya-rtk/pull/5)).
+
+### Bug Fixes
+
+* **arc:** preserve branch tracking, rebase context, filenames, diagnostics, and explicit output formats in `arc status`; retain native stream boundaries, bytes, and exit codes when filtering is unsafe ([#5](https://github.com/idolgoff/ya-rtk/pull/5)).
+* **tee:** truncate UTF-8 text captures at character boundaries while preserving binary output byte-for-byte up to the configured limit ([#5](https://github.com/idolgoff/ya-rtk/pull/5)).
+* **arc:** replay captured stdout and stderr independently to prevent one filled pipe from blocking delivery of the other stream ([#6](https://github.com/idolgoff/ya-rtk/pull/6)).
+
 ## [0.43.0](https://github.com/idolgoff/ya-rtk/compare/v0.42.4...v0.43.0) (2026-11-17)
 
 Yandex fork release based on upstream 0.42.4 with selective correctness

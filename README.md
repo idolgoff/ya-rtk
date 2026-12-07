@@ -93,7 +93,7 @@ Download from [releases](https://github.com/rtk-ai/rtk/releases):
 ### Verify Installation
 
 ```bash
-rtk --version   # Should show "rtk yandex 0.43.0"
+rtk --version   # Should show "rtk yandex 0.44.0"
 rtk gain        # Should show token savings stats
 ```
 
