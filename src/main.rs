@@ -853,10 +853,13 @@ For raw execution use rtk proxy ya …"
     YaLog {
         /// Path to the saved log
         path: PathBuf,
-        /// Show this one-based physical line, decoding any JSONL text
+        /// Show a one-based physical line, decoding JSONL when integers fit in i64 or u64
         #[arg(long)]
         line: Option<NonZeroUsize>,
-        /// One-based page of the index or the selected line
+        /// Match literal text in decoded JSON string values or native lines (case-sensitive, use --search=--flag for a leading dash)
+        #[arg(long, conflicts_with = "line", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        search: Option<String>,
+        /// One-based page of the index, search results or selected line
         #[arg(long, default_value = "1")]
         page: NonZeroUsize,
     },
@@ -2441,8 +2444,18 @@ fn run_cli() -> Result<i32> {
 
         Commands::Ya { args } => ya_cmd::run(&args, cli.verbose)?,
 
-        Commands::YaLog { path, line, page } => {
-            ya_log::run(&path, line.map(NonZeroUsize::get), page.get())?;
+        Commands::YaLog {
+            path,
+            line,
+            search,
+            page,
+        } => {
+            ya_log::run(
+                &path,
+                line.map(NonZeroUsize::get),
+                search.as_deref(),
+                page.get(),
+            )?;
             0
         }
 

@@ -1114,3 +1114,91 @@ fn streamed_projection_does_not_publish_a_hint_that_expands_output() {
         "unadvertised pending capture must be removed without rotation"
     );
 }
+
+#[test]
+fn long_guidance_links_to_the_saved_final_record_only_with_inline_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let fail = r#"{"type":"fail","stage":"test","text":"expected two items"}"#;
+    let finish = serde_json::json!({
+        "type":"finished", "exit_code":10, "counters":{},
+        "tips":["retry the test"], "advice":"optional guidance ".repeat(80)
+    });
+    let raw = format!("{START}\n{fail}\n{finish}\n");
+    let result = live(dir.path(), &["ya", "test"], &raw, 10, true);
+    assert_eq!(result.status.code(), Some(10));
+    let shown = combined(&result);
+    assert!(shown.contains("expected two items"));
+    assert!(!shown.contains("optional guidance"));
+    let hint = shown
+        .lines()
+        .find_map(|line| line.strip_prefix("Read full ya guidance: "))
+        .unwrap();
+    assert!(hint.contains(" ya-log --line 5 -- "), "{hint}");
+    let recovered = Command::new("sh").args(["-c", hint]).output().unwrap();
+    assert!(recovered.status.success());
+    let detail = combined(&recovered);
+    assert!(detail.contains("retry the test"));
+    assert!(detail.contains(&"optional guidance ".repeat(80)));
+
+    for (fixture, tee) in [
+        (raw.clone(), false),
+        (raw.replace(fail, ""), true),
+        (
+            raw.replace(
+                fail,
+                &format!(
+                    "{}{}",
+                    "{\"type\":\"progress\",\"stage\":\"test\",\"done\":1}\n".repeat(25_000),
+                    fail
+                ),
+            ),
+            true,
+        ),
+        (
+            raw.replace(&"optional guidance ".repeat(80), "optional guidance"),
+            true,
+        ),
+    ] {
+        let shown = combined(&live(dir.path(), &["ya", "test"], &fixture, 10, tee));
+        assert!(shown.contains("optional guidance"), "{shown}");
+        assert!(!shown.contains("Read full ya guidance: "));
+    }
+}
+
+#[test]
+fn preserves_wide_integer_ids_in_summary_and_saved_detail() {
+    let dir = tempfile::tempdir().unwrap();
+    let progress = "{\"type\":\"progress\",\"stage\":\"test\",\"done\":1}\n".repeat(12);
+    let sibling = r#"{"type":"message","text":"healthy sibling"}"#;
+    for id in ["18446744073709551617", "-9223372036854775809"] {
+        let record =
+            format!(r#"{{"type":"fail","stage":"test","text":"lookup","details":{{"id":{id}}}}}"#);
+        let raw = format!("{START}\n{progress}{sibling}\n{record}\n{SUCCESS}\n");
+        let shown = combined(&pipe(dir.path(), "ya-test", &raw));
+        assert!(shown.contains("ya test result"));
+        assert!(shown.contains("healthy sibling"));
+        assert!(shown.contains(&record));
+        let path = dir.path().join("saved.log");
+        fs::write(&path, &record).unwrap();
+        let detail = base_command(dir.path())
+            .args(["ya-log", "--line", "1"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(detail.status.success());
+        assert!(combined(&detail).contains(&record));
+    }
+    let valid = r#"{"type":"message","text":"escaped \"18446744073709551617\"","details":[18446744073709551615,-9223372036854775808,123456789012345678901.5]}"#;
+    let raw = format!("{START}\n{progress}{valid}\n{SUCCESS}\n");
+    let shown = combined(&pipe(dir.path(), "ya-test", &raw));
+    assert!(shown.contains("escaped \"18446744073709551617\""));
+    assert!(shown.contains("18446744073709551615,-9223372036854775808"));
+    let finish = r#"{"type":"finished","exit_code":0,"counters":{"n":18446744073709551617}}"#;
+    let shown = combined(&pipe(
+        dir.path(),
+        "ya-test",
+        &format!("{START}\n{progress}{finish}\n"),
+    ));
+    assert!(shown.contains(finish));
+    assert!(shown.contains("not summarized"));
+}

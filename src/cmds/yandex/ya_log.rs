@@ -1,6 +1,9 @@
-//! Read individual physical lines or a paged index from a saved ya log.
+//! Read, index or search a saved ya log.
 
-use super::{source_lines::native_failure, ya_jsonl::routine_event_name};
+use super::{
+    source_lines::native_failure,
+    ya_jsonl::{has_wide_integer, routine_event_name},
+};
 use anyhow::{bail, Context, Result};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -10,24 +13,26 @@ use std::io::{self, BufRead, BufReader, Seek, Write as _};
 use std::path::Path;
 
 const INDEX_ROWS: usize = 16;
+const SEARCH_PREVIEW_BYTES: usize = 152;
 const DETAIL_BYTES: usize = 8 * 1024;
 const COMMAND_BYTES: usize = 1024;
 const PRIORITIES: usize = 4;
 
-pub fn run(path: &Path, line: Option<usize>, page: usize) -> Result<()> {
-    let view = read(path, line, page).with_context(|| format!("saved ya log {path:?}"))?;
+pub fn run(path: &Path, line: Option<usize>, search: Option<&str>, page: usize) -> Result<()> {
+    let view = read(path, line, search, page).with_context(|| format!("saved ya log {path:?}"))?;
     io::stdout().lock().write_all(view.as_bytes())?;
     Ok(())
 }
 
-fn read(path: &Path, line: Option<usize>, page: usize) -> Result<String> {
+fn read(path: &Path, line: Option<usize>, search: Option<&str>, page: usize) -> Result<String> {
     if !fs::metadata(path)?.is_file() {
         bail!("expected a regular file");
     }
     let mut reader = BufReader::new(File::open(path)?);
-    match line {
-        Some(line) => detail(&mut reader, path, line, page),
-        None => index(&mut reader, path, page),
+    match (line, search) {
+        (Some(line), _) => detail(&mut reader, path, line, page),
+        (None, Some(query)) => search_index(&mut reader, path, query, page),
+        (None, None) => index(&mut reader, path, page),
     }
 }
 
@@ -75,6 +80,51 @@ fn index(reader: &mut BufReader<File>, path: &Path, page: usize) -> Result<Strin
     output.push_str("Use --line N to read a listed physical line.\n");
     if page < pages {
         append_next(&mut output, path, None, page + 1);
+    }
+    Ok(output)
+}
+
+fn search_index(
+    reader: &mut impl BufRead,
+    path: &Path,
+    query: &str,
+    page: usize,
+) -> Result<String> {
+    let start = (page - 1).saturating_mul(INDEX_ROWS);
+    let end = start.saturating_add(INDEX_ROWS);
+    let mut count = 0;
+    let mut rows = String::new();
+    scan(reader, |line, record| {
+        if let Some((text, offset)) = record.find(query) {
+            if (start..end).contains(&count) {
+                let snippet = search_preview(text, offset, query.len());
+                rows.push_str(&format!("  line {line}: {} | {snippet}\n", record.label));
+            }
+            count += 1;
+        }
+    })?;
+    let pages = count.div_ceil(INDEX_ROWS).max(1);
+    if page > pages {
+        bail!("search page {page} is past the end ({pages} pages)");
+    }
+    if count == 0 {
+        return Ok("Ya log search: no matching records.\n".into());
+    }
+    let end = end.min(count);
+    let mut output = format!(
+        "Ya log search — page {page}/{pages}, matches {}–{end} of {count}\n{rows}",
+        start + 1
+    );
+    output.push_str("Use --line N to read a listed physical line.\n");
+    if page < pages {
+        let next = page + 1;
+        if let Some(command) = command_with_search(path, None, Some(next), Some(query)) {
+            output.push_str(&format!("Next page: {command}\n"));
+        } else {
+            output.push_str(&format!(
+                "Next page: set --page {next} for the same search.\n"
+            ));
+        }
     }
     Ok(output)
 }
@@ -203,10 +253,25 @@ impl<'a> Record<'a> {
         output
     }
 
+    fn find(&self, query: &str) -> Option<(&str, usize)> {
+        if let Some(fields) = &self.fields {
+            fields
+                .values()
+                .find_map(|value| find_in_value(value, query))
+        } else {
+            self.raw
+                .find(query)
+                .map(|offset| (self.raw.as_ref(), offset))
+        }
+    }
+
     fn detail(self) -> Result<Cow<'a, str>> {
         let Some(mut fields) = self.fields else {
             return Ok(self.raw);
         };
+        if has_wide_integer(&self.raw) {
+            return Ok(self.raw);
+        }
         let mut detail = String::new();
         for key in ["text", "advice"] {
             if let Some(text) = fields.get(key).and_then(Value::as_str) {
@@ -217,6 +282,63 @@ impl<'a> Record<'a> {
         detail.push_str(&serde_json::to_string_pretty(&fields)?);
         Ok(Cow::Owned(detail))
     }
+}
+
+fn find_in_value<'a>(value: &'a Value, query: &str) -> Option<(&'a str, usize)> {
+    match value {
+        Value::String(text) => text.find(query).map(|offset| (text.as_str(), offset)),
+        Value::Array(values) => values.iter().find_map(|value| find_in_value(value, query)),
+        Value::Object(fields) => fields
+            .values()
+            .find_map(|value| find_in_value(value, query)),
+        _ => None,
+    }
+}
+
+fn search_preview(text: &str, offset: usize, match_len: usize) -> String {
+    let (before, matched_and_after) = text.split_at(offset);
+    let (matched, after) = matched_and_after.split_at(match_len);
+    let budget = SEARCH_PREVIEW_BYTES - 2 * '…'.len_utf8();
+    let (matched_len, remaining) = fit_snippet(matched.chars(), budget);
+    let (left_len, left_remaining) = fit_snippet(before.chars().rev(), remaining / 2);
+    let (right_len, _) = if matched_len == match_len {
+        fit_snippet(after.chars(), remaining - remaining / 2 + left_remaining)
+    } else {
+        (0, 0)
+    };
+    let mut output = String::new();
+    if left_len < before.len() {
+        output.push('…');
+    }
+    let snippet = &text[offset - left_len..offset + matched_len + right_len];
+    for ch in snippet.chars() {
+        if ch.is_control() {
+            output.extend(ch.escape_default());
+        } else {
+            output.push(ch);
+        }
+    }
+    if matched_len < match_len || right_len < after.len() {
+        output.push('…');
+    }
+    output
+}
+
+fn fit_snippet(chars: impl Iterator<Item = char>, mut remaining: usize) -> (usize, usize) {
+    let mut bytes = 0;
+    for ch in chars {
+        let width = if ch.is_control() {
+            ch.escape_default().count()
+        } else {
+            ch.len_utf8()
+        };
+        if width > remaining {
+            break;
+        }
+        remaining -= width;
+        bytes += ch.len_utf8();
+    }
+    (bytes, remaining)
 }
 
 fn preview(text: &str, max_bytes: usize) -> String {
@@ -251,12 +373,28 @@ pub(super) fn view_command(
     line: Option<usize>,
     page: Option<usize>,
 ) -> Option<String> {
-    let executable = quote_path(&std::env::current_exe().ok()?)?;
-    let path = quote_path(path)?;
+    command_with_search(path, line, page, None)
+}
+
+fn command_with_search(
+    path: &Path,
+    line: Option<usize>,
+    page: Option<usize>,
+    search: Option<&str>,
+) -> Option<String> {
+    let executable = quote_arg(std::env::current_exe().ok()?.to_str()?)?;
+    let path = quote_arg(path.to_str()?)?;
     let invoke = if cfg!(windows) { "& " } else { "" };
     let mut command = format!("{invoke}{executable} ya-log");
     if let Some(line) = line {
         write!(command, " --line {line}").unwrap();
+    }
+    if let Some(search) = search {
+        if search.len() > COMMAND_BYTES || (cfg!(windows) && search.contains('"')) {
+            return None;
+        }
+        let query = quote_arg(search)?;
+        write!(command, " --search={query}").ok()?;
     }
     if let Some(page) = page {
         write!(command, " --page {page}").unwrap();
@@ -265,21 +403,20 @@ pub(super) fn view_command(
     (command.len() <= COMMAND_BYTES).then_some(command)
 }
 
-fn quote_path(path: &Path) -> Option<String> {
-    let path = path.to_str()?;
-    if path.is_empty() || path.chars().any(char::is_control) {
+fn quote_arg(arg: &str) -> Option<String> {
+    if arg.is_empty() || arg.chars().any(char::is_control) {
         return None;
     }
     let quoted = if cfg!(windows) {
         // PowerShell single-quoted strings use doubled apostrophes.
-        if path.contains(['‚', '‛']) {
+        if arg.contains(['‚', '‛']) {
             return None;
         }
-        path.replace('\'', "''")
+        arg.replace('\'', "''")
             .replace('‘', "‘‘")
             .replace('’', "’’")
     } else {
-        path.replace('\'', "'\\''")
+        arg.replace('\'', "'\\''")
     };
     Some(format!("'{quoted}'"))
 }

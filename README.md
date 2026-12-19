@@ -172,6 +172,7 @@ rtk ya make -t path/to/tests    # Test envelope (fails + Logsdir, streamed)
 rtk ya test -F '*order*' -r path
 rtk ya make python -r           # Build progress collapsed
 rtk ya-log 'saved ya log.jsonl' # Index diagnostics from an existing log
+rtk ya-log --search 'TestOrder' -- 'saved ya log.jsonl'
 rtk ya-log 'saved ya log.jsonl' --line 42 --page 2
 rtk arc status                  # Compact like git status
 rtk arc log -n 20               # Oneline bias
@@ -182,8 +183,21 @@ rtk arc show HEAD               # Compact commit + patch
 `rtk ya-log` lists up to 16 entries per index page, beginning with failures and
 final records. `--line` uses one-based physical line numbers in the saved file.
 It shows decoded multiline text and JSON fields, or the captured text for a
-native or malformed line. Use `--page` to continue the index or a long line.
+native or malformed line. For integer IDs outside the signed and unsigned 64-bit
+ranges, the detail view keeps the original JSON line, including its escapes,
+to preserve every digit. Use `--search` for a case-sensitive literal in decoded
+JSON string values or native text. Each matching line contributes one excerpt
+in file order. Use `--search=--flag` when the query starts with a dash.
+Use `--page` to continue the index, search results or a long line.
 The printed continuation uses shell quoting for POSIX shells or PowerShell.
+
+When a failed build already shows the failure and has a complete saved log,
+RTK can replace long final tips and advice with a command to read that record.
+A missing or partial capture keeps the guidance inline.
+
+For a dirty `arc status`, the compact file list keeps native ahead, behind and
+diverged tracking information, including upstream names and push or pull advice.
+Unrecognized tracking or misplaced advice preserves the original output.
 
 ### GitHub CLI
 ```bash

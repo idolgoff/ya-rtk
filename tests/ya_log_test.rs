@@ -335,3 +335,143 @@ fn reads_non_utf8_paths_without_fabricating_a_shell_command() {
     );
     assert!(second.contains("line 17: native"));
 }
+
+#[test]
+fn searches_decoded_text_nested_metadata_and_native_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("search.jsonl");
+    let filler = "界".repeat(12_000);
+    let text = format!("{filler}left 漢42.*字 right{filler}\nextra");
+    let fixture = [
+        String::from("other output"),
+        String::new(),
+        serde_json::json!({"type": "message", "text": text}).to_string(),
+        r#"{"type":"fail","path":"pkg/\u6f2242.*\u5b57"}"#.into(),
+        r#"{"type":"slowest_tests","tests":[{"target":{"name":"run/漢42.*字"}}]}"#.into(),
+        r#"{"type":"progress","node":{"path":"pkg/漢42.*字","elapsed":0.1}}"#.into(),
+        format!("{filler}left 漢42.*字 right{filler}"),
+        String::from("漢42 anything 字"),
+    ]
+    .join("\n");
+    fs::write(&path, fixture).unwrap();
+
+    let view = successful(
+        reader(dir.path())
+            .arg(&path)
+            .args(["--search", "漢42.*字"])
+            .output()
+            .unwrap(),
+    );
+    for expected in [
+        "matches 1–5 of 5",
+        "line 3: message | …",
+        "line 4: fail | pkg/漢42.*字",
+        "line 5: slowest_tests | run/漢42.*字",
+        "line 6: progress | pkg/漢42.*字",
+        "line 7: native | …",
+    ] {
+        assert!(view.contains(expected), "{view}");
+    }
+    assert_eq!(view.matches("left 漢42.*字 right").count(), 2);
+
+    let numeric = successful(
+        reader(dir.path())
+            .arg(&path)
+            .args(["--search", "42"])
+            .output()
+            .unwrap(),
+    );
+    assert!(numeric.contains("matches 1–6 of 6"), "{numeric}");
+}
+
+#[test]
+fn follows_search_continuation_for_literal_paths_and_queries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = Path::new("-- saved $name & 'notes’; 100%.jsonl");
+    let query = "-'literal’ $(nothing) & *";
+    let matching_line = format!("native {query}\n");
+    let fixture = format!("no match\n{}", matching_line.repeat(17));
+    fs::write(dir.path().join(path), fixture).unwrap();
+
+    let first = successful(
+        reader(dir.path())
+            .arg(format!("--search={query}"))
+            .arg("--")
+            .arg(path)
+            .output()
+            .unwrap(),
+    );
+    assert!(first.contains("matches 1–16 of 17"), "{first}");
+    assert!(first.contains("line 17: native"), "{first}");
+    assert!(!first.contains("line 18:"), "{first}");
+    let second = follow(dir.path(), &first);
+    assert!(second.contains("matches 17–17 of 17"), "{second}");
+    assert!(
+        second.contains(&format!("line 18: native | native {query}")),
+        "{second}"
+    );
+    assert!(!second.contains("Next page:"), "{second}");
+}
+
+#[test]
+fn validates_search_options_and_empty_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("search.jsonl");
+    fs::write(&path, "other output\n").unwrap();
+
+    let view = successful(
+        reader(dir.path())
+            .arg(&path)
+            .args(["--search", "missing"])
+            .output()
+            .unwrap(),
+    );
+    assert!(view.contains("no matching records"));
+    for (args, expected) in [
+        (&["--search=", "--page", "1"][..], "--search"),
+        (
+            &["--search", "other", "--line", "1"][..],
+            "cannot be used with",
+        ),
+        (
+            &["--search", "other", "--page", "2"][..],
+            "search page 2 is past",
+        ),
+    ] {
+        let output = reader(dir.path()).arg(&path).args(args).output().unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+}
+
+#[test]
+fn searches_across_decoded_newlines_and_paginates_without_raw_controls() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("multiline.jsonl");
+    let query = "one\ntwo";
+    let record = serde_json::json!({"type": "message", "text": query});
+    fs::write(&path, format!("{record}\n").repeat(17)).unwrap();
+
+    let first = successful(
+        reader(dir.path())
+            .arg(&path)
+            .args(["--search", query])
+            .output()
+            .unwrap(),
+    );
+    assert!(first.contains("line 16: message | one\\ntwo"), "{first}");
+    assert!(
+        first.contains("Next page: set --page 2 for the same search."),
+        "{first}"
+    );
+    let second = successful(
+        reader(dir.path())
+            .arg(&path)
+            .args(["--search", query, "--page", "2"])
+            .output()
+            .unwrap(),
+    );
+    assert!(second.contains("line 17: message | one\\ntwo"), "{second}");
+}

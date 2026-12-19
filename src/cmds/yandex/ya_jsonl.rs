@@ -2,6 +2,8 @@
 //! supplies the status and counters; diagnostic records do not change them.
 
 use super::ya_log;
+use lazy_static::lazy_static;
+use regex::Regex;
 use serde_json::{Map, Value};
 use std::{
     collections::HashMap,
@@ -177,6 +179,25 @@ fn object_like(line: &str) -> bool {
     line.trim_start().starts_with('{')
 }
 
+// serde_json can silently turn integer identifiers outside i64/u64 into rounded f64s
+// inspect only valid JSON with long digit runs, skipping strings and floating-point literals
+pub(super) fn has_wide_integer(line: &str) -> bool {
+    lazy_static! {
+        static ref LONG_DIGITS: Regex = Regex::new(r"[0-9]{19}").unwrap();
+        static ref LITERAL: Regex =
+            Regex::new(r#""(?:[^"\\]|\\.)*"|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"#).unwrap();
+    }
+    LONG_DIGITS.is_match(line)
+        && LITERAL.find_iter(line).any(|m| {
+            let token = m.as_str();
+            token.len() >= 20
+                && !token.starts_with('"')
+                && !token.contains(['.', 'e', 'E'])
+                && token.parse::<u64>().is_err()
+                && token.parse::<i64>().is_err()
+        })
+}
+
 fn decode_event(
     line: &str,
     number: usize,
@@ -337,10 +358,21 @@ fn parse_numbered<'a>(
                 handler = Some(started_handler(&fields, number)?.to_owned());
             }
             Kind::Finished => {
+                if has_wide_integer(line) {
+                    return Err(Rejection::at(
+                        number,
+                        "integer outside the exact ya result range",
+                    ));
+                }
                 finished = Some(final_event(fields, source, expected_exit)?);
             }
             Kind::Message | Kind::Fail | Kind::Tests | Kind::SlowestTests => {
-                let (block, message) = diagnostic(fields, kind, &name, source)?;
+                let (mut block, mut message) = diagnostic(fields, kind, &name, source)?;
+                if has_wide_integer(line) {
+                    // retain just this diagnostic verbatim and never group by rounded metadata
+                    block.text = format!("{name} [{source}] {line}\n");
+                    message = None;
+                }
                 if block.priority == Priority::Fail {
                     failures.push(block);
                 } else {
@@ -745,6 +777,21 @@ impl Summary {
         raw_path: &Path,
         full_view_bytes: usize,
     ) -> Option<String> {
+        // keep the failure itself inline and point only optional guidance at its saved record
+        if self.has_failures && self.exit_code != 0 {
+            let guidance = self.guidance.as_ref()?;
+            if guidance.source.label != LineLabel::Raw {
+                return None;
+            }
+            let command = ya_log::view_command(raw_path, Some(guidance.source.first), None)?;
+            let hint = format!("Read full ya guidance: {command}\n");
+            if hint.len() >= guidance.text.len() {
+                return None;
+            }
+            return self
+                .full_view(max_bytes, "", Some(&hint), false)
+                .filter(|view| view.len() < full_view_bytes);
+        }
         let note = saved_reader_note(raw_path)?;
         if let Some(view) = self
             .stderr_view(max_bytes, &note)
