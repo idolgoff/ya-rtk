@@ -705,7 +705,8 @@ fn previews_successful_test_stderr_only_with_normal_complete_live_capture() {
         let shown = combined(&result);
         assert!(shown.contains(r#""path":"example/test","details":{"tool":"test-runner"}"#));
         if expected_preview {
-            assert!(shown.contains("[test stderr excerpt; see raw line 4 in saved raw output]"));
+            assert!(shown.contains("message [raw line 4]"));
+            assert!(shown.contains("[test stderr excerpt]"));
             assert!(!shown.contains("third stderr line"), "{shown}");
             let first = "first stderr line\n";
             let (_, rest) = shown.split_once(first).unwrap();
@@ -721,6 +722,54 @@ fn previews_successful_test_stderr_only_with_normal_complete_live_capture() {
             assert!(!shown.contains("Read saved diagnostics: "));
             assert!(!dir.path().join("tee").is_dir());
         }
+    }
+}
+
+#[test]
+fn repeated_stderr_previews_keep_one_address_per_event_and_one_working_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let stderr = |id| {
+        serde_json::json!({
+            "type": "message", "severity": "info",
+            "text": format!("Test command err:\nfirst {id}\nsecond\nhidden {id} {}", "x".repeat(1100))
+        })
+    };
+    let warning = r#"{"type":"message","severity":"warning","text":"keep this warning"}"#;
+    let raw = format!(
+        "{START}\n{}\n{warning}\n{}\n{SUCCESS}\n",
+        stderr(1),
+        stderr(2)
+    );
+    let shown = combined(&live_with_tee_mode(
+        dir.path(),
+        &["ya", "test"],
+        &raw,
+        0,
+        true,
+        "always",
+    ));
+    assert!(shown.contains("keep this warning"));
+    assert!(!shown.contains("hidden"));
+    assert_eq!(shown.matches("[test stderr excerpt]").count(), 2);
+    assert_eq!(shown.matches("Read saved diagnostics: ").count(), 1);
+    assert!(shown.contains("Put --line N before --"));
+    assert!(saved_diagnostics(&shown).ends_with(&raw));
+    let reader = shown
+        .lines()
+        .find_map(|line| line.strip_prefix("Read saved diagnostics: "))
+        .unwrap();
+    for (id, line) in [(1, 4), (2, 6)] {
+        assert_eq!(shown.matches(&format!("raw line {line}")).count(), 1);
+        assert!(shown.contains(&format!("message [raw line {line}]")));
+        assert!(shown.contains(&format!("first {id}\nsecond\n[test stderr excerpt]")));
+        let command = reader.replacen(" ya-log -- ", &format!(" ya-log --line {line} -- "), 1);
+        let result = Command::new("/bin/sh")
+            .args(["-c", &command])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(combined(&result).contains(&format!("hidden {id}")));
     }
 }
 
@@ -771,7 +820,8 @@ fn pipe_previews_test_stderr_only_when_recovery_is_already_needed() {
 
     let raw = test_stderr_fixture(&format!("first\n{}\nlast", "x".repeat(25_000)));
     let shown = combined(&pipe_with_tee(dir.path(), "ya-test", &raw, true));
-    assert!(shown.contains("[test stderr excerpt; see raw line 2 in saved raw output]"));
+    assert!(shown.contains("message [raw line 2]"));
+    assert!(shown.contains("[test stderr excerpt]"));
     assert!(!shown.contains(&"x".repeat(513)));
     assert_eq!(saved_diagnostics(&shown), raw);
 }
@@ -1113,4 +1163,164 @@ fn streamed_projection_does_not_publish_a_hint_that_expands_output() {
         1,
         "unadvertised pending capture must be removed without rotation"
     );
+}
+
+#[test]
+fn long_guidance_links_to_the_saved_final_record_only_with_inline_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let fail = r#"{"type":"fail","stage":"test","text":"expected two items"}"#;
+    let finish = serde_json::json!({
+        "type":"finished", "exit_code":10, "counters":{},
+        "tips":["retry the test"], "advice":"optional guidance ".repeat(80)
+    });
+    let raw = format!("{START}\n{fail}\n{finish}\n");
+    let result = live(dir.path(), &["ya", "test"], &raw, 10, true);
+    assert_eq!(result.status.code(), Some(10));
+    let shown = combined(&result);
+    assert!(shown.contains("expected two items"));
+    assert!(!shown.contains("optional guidance"));
+    let hint = shown
+        .lines()
+        .find_map(|line| line.strip_prefix("Read full ya guidance: "))
+        .unwrap();
+    assert!(hint.contains(" ya-log --line 5 -- "), "{hint}");
+    let recovered = Command::new("sh").args(["-c", hint]).output().unwrap();
+    assert!(recovered.status.success());
+    let detail = combined(&recovered);
+    assert!(detail.contains("retry the test"));
+    assert!(detail.contains(&"optional guidance ".repeat(80)));
+
+    for (fixture, tee) in [
+        (raw.clone(), false),
+        (raw.replace(fail, ""), true),
+        (
+            raw.replace(
+                fail,
+                &format!(
+                    "{}{}",
+                    "{\"type\":\"progress\",\"stage\":\"test\",\"done\":1}\n".repeat(25_000),
+                    fail
+                ),
+            ),
+            true,
+        ),
+        (
+            raw.replace(&"optional guidance ".repeat(80), "optional guidance"),
+            true,
+        ),
+    ] {
+        let shown = combined(&live(dir.path(), &["ya", "test"], &fixture, 10, tee));
+        assert!(shown.contains("optional guidance"), "{shown}");
+        assert!(!shown.contains("Read full ya guidance: "));
+    }
+}
+
+#[test]
+fn preserves_wide_integer_ids_in_summary_and_saved_detail() {
+    let dir = tempfile::tempdir().unwrap();
+    let progress = "{\"type\":\"progress\",\"stage\":\"test\",\"done\":1}\n".repeat(12);
+    let sibling = r#"{"type":"message","text":"healthy sibling"}"#;
+    for id in ["18446744073709551617", "-9223372036854775809"] {
+        let record =
+            format!(r#"{{"type":"fail","stage":"test","text":"lookup","details":{{"id":{id}}}}}"#);
+        let raw = format!("{START}\n{progress}{sibling}\n{record}\n{SUCCESS}\n");
+        let shown = combined(&pipe(dir.path(), "ya-test", &raw));
+        assert!(shown.contains("ya test result"));
+        assert!(shown.contains("healthy sibling"));
+        assert!(shown.contains(&record));
+        let path = dir.path().join("saved.log");
+        fs::write(&path, &record).unwrap();
+        let detail = base_command(dir.path())
+            .args(["ya-log", "--line", "1"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(detail.status.success());
+        assert!(combined(&detail).contains(&record));
+    }
+    let valid = r#"{"type":"message","text":"escaped \"18446744073709551617\"","details":[18446744073709551615,-9223372036854775808,123456789012345678901.5]}"#;
+    let raw = format!("{START}\n{progress}{valid}\n{SUCCESS}\n");
+    let shown = combined(&pipe(dir.path(), "ya-test", &raw));
+    assert!(shown.contains("escaped \"18446744073709551617\""));
+    assert!(shown.contains("18446744073709551615,-9223372036854775808"));
+    let finish = r#"{"type":"finished","exit_code":0,"counters":{"n":18446744073709551617}}"#;
+    let shown = combined(&pipe(
+        dir.path(),
+        "ya-test",
+        &format!("{START}\n{progress}{finish}\n"),
+    ));
+    assert!(shown.contains(finish));
+    assert!(shown.contains("not summarized"));
+}
+
+#[test]
+fn keeps_native_ya_errors_when_no_summary_or_recovery_would_be_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let usage = "Do not know what to do with --example-option value\n";
+    let startup = "Exception during module \"file_log\" initialization: permission denied\n";
+    let traceback = format!("{startup}{}", "native frame\n".repeat(90));
+    for (mode, filter) in [("test", "ya-test"), ("make", "ya-build")] {
+        for (raw, expected) in [(usage, usage), (traceback.as_str(), startup)] {
+            let shown = combined(&pipe(dir.path(), filter, raw));
+            assert_eq!(shown, expected);
+        }
+        let noise = "native progress\n";
+        assert!(combined(&pipe(dir.path(), filter, noise)).is_empty());
+        install_fake_ya(dir.path(), "");
+        fs::write(
+            dir.path().join("ya"),
+            "#!/bin/sh\ncat producer.jsonl >&2\nexit \"$RTK_JSONL_TEST_EXIT\"\n",
+        )
+        .unwrap();
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let paths =
+            std::iter::once(dir.path().to_path_buf()).chain(std::env::split_paths(&inherited));
+        let path = std::env::join_paths(paths).unwrap();
+        let padded = format!("{:<488}\nframe\nframe\n", startup.trim_end());
+        let boundary = "x".repeat(499);
+        for (status, raw, expected) in [
+            (4, usage, usage),
+            (254, "Stop\n", "Stop\n"),
+            (1, &traceback, &traceback),
+            (0, noise, ""),
+            (1, "", ""),
+            (1, "Error: kept\n", "Error: kept\n"),
+        ] {
+            fs::write(dir.path().join("producer.jsonl"), raw).unwrap();
+            let result = base_command(dir.path())
+                .args(["ya", mode])
+                .env("PATH", &path)
+                .env("RTK_JSONL_TEST_EXIT", status.to_string())
+                .env("RTK_TEE", "0")
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(status));
+            assert_eq!(combined(&result), expected, "{mode} {status}");
+        }
+        for raw in [&padded, &boundary, &traceback] {
+            fs::write(dir.path().join("producer.jsonl"), raw).unwrap();
+            let result = base_command(dir.path())
+                .args(["ya", mode])
+                .env("PATH", &path)
+                .env("RTK_JSONL_TEST_EXIT", "1")
+                .env("RTK_TEE", "1")
+                .output()
+                .unwrap();
+            let shown = combined(&result);
+            assert_eq!(result.status.code(), Some(1));
+            if raw == &traceback {
+                assert!(shown.starts_with(startup) && shown.len() < raw.len());
+                let saved = fs::read_dir(dir.path().join("tee"))
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .any(|file| {
+                        shown.contains(file.path().to_str().unwrap())
+                            && fs::read_to_string(file.path()).unwrap() == *raw
+                    });
+                assert!(saved, "{shown}");
+            } else {
+                assert_eq!(shown.trim_end(), raw.trim_end());
+            }
+        }
+    }
 }

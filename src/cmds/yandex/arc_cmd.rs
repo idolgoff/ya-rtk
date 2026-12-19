@@ -8,6 +8,8 @@ use crate::core::guard::never_worse;
 use crate::core::runner;
 use crate::core::utils::resolved_command;
 use anyhow::Result;
+use lazy_static::lazy_static;
+use regex::Regex;
 use std::ffi::OsString;
 use std::process::Command;
 
@@ -16,6 +18,22 @@ const DEFAULT_LOG_LIMIT: usize = 10;
 
 /// Diff line budget (same ballpark as `rtk git diff`).
 const ARC_DIFF_MAX_LINES: usize = 500;
+
+lazy_static! {
+    // a complete native tracking block immediately following "On branch"
+    static ref ARC_NATIVE_TRACKING: Regex = Regex::new(concat!(
+        r"\A\n(?:",
+        r"Your branch have [0-9]+ more commits than '[^'\s\x00-\x1f\x7f]+'\.\n",
+        r#"  \(use "arc push" to publish your local commits\)\n"#,
+        r"|'[^'\s\x00-\x1f\x7f]+' have [0-9]+ more commits than your branch\.\n",
+        r"Your branch can be fast-forwarded\.\n",
+        r#"  \(use "arc pull" to update your local branch\)\n"#,
+        r"|Your branch and '[^'\s\x00-\x1f\x7f]+' have diverged,\n",
+        r"and have [0-9]+ and [0-9]+ different commits? each, respectively\.\n",
+        r")",
+    ))
+    .expect("valid arc tracking regex");
+}
 
 /// First-token subdispatch for filter routing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,21 +306,37 @@ pub fn filter_arc_status(raw: &str) -> String {
     let mut section_has_entries = false;
     let mut tracked_indent = None;
 
-    for line in stripped.lines() {
+    let mut lines = stripped.lines();
+    while let Some(line) = lines.next() {
         let trimmed = line.trim();
         if line.is_empty() || (trimmed.is_empty() && section != StatusSection::Untracked) {
             continue;
         }
-        if is_arc_status_advice(line, section) {
+        if !section_has_entries && is_arc_status_advice(line, section) {
             continue;
         }
 
         if section == StatusSection::None && line == trimmed {
             if let Some(name) = trimmed.strip_prefix("On branch ") {
+                if branch.is_some() || tracking.is_some() || !out.is_empty() {
+                    return raw.to_owned();
+                }
                 branch = Some(name.to_string());
+                if let Some(rest) = stripped.trim_start_matches('\n').strip_prefix(line) {
+                    if let Some(block) = ARC_NATIVE_TRACKING.find(rest) {
+                        if raw.contains('\u{1b}') {
+                            return raw.to_owned();
+                        }
+                        tracking = Some(block.as_str().trim_end_matches('\n').to_owned());
+                        lines = rest[block.end()..].lines();
+                    }
+                }
                 continue;
             }
             if trimmed.starts_with("HEAD detached ") {
+                if branch.is_some() || tracking.is_some() || !out.is_empty() {
+                    return raw.to_owned();
+                }
                 branch = Some(trimmed.to_string());
                 continue;
             }
@@ -413,13 +447,24 @@ enum StatusSection {
 }
 
 fn is_arc_status_advice(line: &str, section: StatusSection) -> bool {
-    if section == StatusSection::None || !line.starts_with("  (use \"") || line.starts_with("    ") {
-        return false;
-    }
-
-    let advice = line[2..].trim_end();
-    (advice.starts_with("(use \"arc ") || advice.starts_with("(use \"git "))
-        && advice.ends_with(')')
+    matches!(
+        (section, line),
+        (
+            StatusSection::Staged,
+            "  (use \"arc reset HEAD <file>...\" to unstage)"
+        ) | (
+            StatusSection::Unstaged,
+            "  (use \"arc add <file>...\" to update what will be committed)"
+                | "  (use \"arc add/rm <file>...\" to update what will be committed)"
+                | "  (use \"arc checkout <file>...\" to discard changes in working directory)"
+        ) | (
+            StatusSection::Untracked,
+            "  (use \"arc add <file>...\" to include in what will be committed)"
+        ) | (
+            StatusSection::Unmerged,
+            "  (use \"arc add <file>...\" to mark resolution)"
+        )
+    )
 }
 
 fn is_arc_status_footer(line: &str, section: StatusSection) -> bool {

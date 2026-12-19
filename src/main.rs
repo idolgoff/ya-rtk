@@ -853,10 +853,25 @@ For raw execution use rtk proxy ya …"
     YaLog {
         /// Path to the saved log
         path: PathBuf,
-        /// Show this one-based physical line, decoding any JSONL text
+        /// Show a one-based physical line, decoding JSONL when integers fit in i64 or u64
         #[arg(long)]
         line: Option<NonZeroUsize>,
-        /// One-based page of the index or the selected line
+        /// Match literal text in decoded JSON string values or native lines (case-sensitive, use --search=--flag for a leading dash)
+        #[arg(long, conflicts_with = "line", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        search: Option<String>,
+        /// Select exact top-level JSON string values (repeat to require every condition)
+        #[arg(long = "where", value_name = "FIELD=VALUE", conflicts_with = "line")]
+        filters: Vec<ya_log::FieldFilter>,
+        /// List matching lines in decoded JSON text (case-sensitive, single-line literal)
+        #[arg(long, value_name = "TEXT", conflicts_with_all = ["line", "search"], value_parser = ya_log::line_literal)]
+        matching_lines: Option<String>,
+        /// Summarize progress events in the saved log
+        #[arg(long, conflicts_with_all = ["line", "search", "matching_lines", "filters", "page"])]
+        progress: bool,
+        /// Show a shorter progress summary
+        #[arg(long, requires = "progress")]
+        brief: bool,
+        /// One-based page of the index, search results or selected line
         #[arg(long, default_value = "1")]
         page: NonZeroUsize,
     },
@@ -2441,8 +2456,26 @@ fn run_cli() -> Result<i32> {
 
         Commands::Ya { args } => ya_cmd::run(&args, cli.verbose)?,
 
-        Commands::YaLog { path, line, page } => {
-            ya_log::run(&path, line.map(NonZeroUsize::get), page.get())?;
+        Commands::YaLog {
+            path,
+            line,
+            search,
+            filters,
+            matching_lines,
+            progress,
+            brief,
+            page,
+        } => {
+            if progress {
+                crate::cmds::yandex::ya_progress::run(&path, brief)?;
+            } else {
+                let query = ya_log::Query {
+                    filters: &filters,
+                    search: search.as_deref(),
+                    matching_lines: matching_lines.as_deref(),
+                };
+                ya_log::run(&path, line.map(NonZeroUsize::get), query, page.get())?;
+            }
             0
         }
 
