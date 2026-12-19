@@ -628,10 +628,10 @@ fn test_stderr_preview(block: &Block, stderr_start: usize) -> String {
         .take(2)
         .collect::<Vec<_>>()
         .join("\n");
+    // the header keeps the physical line and stderr_view supplies the shared reader
     format!(
-        "{}{preview}\n[test stderr excerpt; see {} in saved raw output]\n",
-        &block.text[..stderr_start],
-        block.source
+        "{}{preview}\n[test stderr excerpt]\n",
+        &block.text[..stderr_start]
     )
 }
 

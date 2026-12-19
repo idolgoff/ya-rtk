@@ -705,7 +705,8 @@ fn previews_successful_test_stderr_only_with_normal_complete_live_capture() {
         let shown = combined(&result);
         assert!(shown.contains(r#""path":"example/test","details":{"tool":"test-runner"}"#));
         if expected_preview {
-            assert!(shown.contains("[test stderr excerpt; see raw line 4 in saved raw output]"));
+            assert!(shown.contains("message [raw line 4]"));
+            assert!(shown.contains("[test stderr excerpt]"));
             assert!(!shown.contains("third stderr line"), "{shown}");
             let first = "first stderr line\n";
             let (_, rest) = shown.split_once(first).unwrap();
@@ -721,6 +722,54 @@ fn previews_successful_test_stderr_only_with_normal_complete_live_capture() {
             assert!(!shown.contains("Read saved diagnostics: "));
             assert!(!dir.path().join("tee").is_dir());
         }
+    }
+}
+
+#[test]
+fn repeated_stderr_previews_keep_one_address_per_event_and_one_working_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let stderr = |id| {
+        serde_json::json!({
+            "type": "message", "severity": "info",
+            "text": format!("Test command err:\nfirst {id}\nsecond\nhidden {id} {}", "x".repeat(1100))
+        })
+    };
+    let warning = r#"{"type":"message","severity":"warning","text":"keep this warning"}"#;
+    let raw = format!(
+        "{START}\n{}\n{warning}\n{}\n{SUCCESS}\n",
+        stderr(1),
+        stderr(2)
+    );
+    let shown = combined(&live_with_tee_mode(
+        dir.path(),
+        &["ya", "test"],
+        &raw,
+        0,
+        true,
+        "always",
+    ));
+    assert!(shown.contains("keep this warning"));
+    assert!(!shown.contains("hidden"));
+    assert_eq!(shown.matches("[test stderr excerpt]").count(), 2);
+    assert_eq!(shown.matches("Read saved diagnostics: ").count(), 1);
+    assert!(shown.contains("Put --line N before --"));
+    assert!(saved_diagnostics(&shown).ends_with(&raw));
+    let reader = shown
+        .lines()
+        .find_map(|line| line.strip_prefix("Read saved diagnostics: "))
+        .unwrap();
+    for (id, line) in [(1, 4), (2, 6)] {
+        assert_eq!(shown.matches(&format!("raw line {line}")).count(), 1);
+        assert!(shown.contains(&format!("message [raw line {line}]")));
+        assert!(shown.contains(&format!("first {id}\nsecond\n[test stderr excerpt]")));
+        let command = reader.replacen(" ya-log -- ", &format!(" ya-log --line {line} -- "), 1);
+        let result = Command::new("/bin/sh")
+            .args(["-c", &command])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(combined(&result).contains(&format!("hidden {id}")));
     }
 }
 
@@ -771,7 +820,8 @@ fn pipe_previews_test_stderr_only_when_recovery_is_already_needed() {
 
     let raw = test_stderr_fixture(&format!("first\n{}\nlast", "x".repeat(25_000)));
     let shown = combined(&pipe_with_tee(dir.path(), "ya-test", &raw, true));
-    assert!(shown.contains("[test stderr excerpt; see raw line 2 in saved raw output]"));
+    assert!(shown.contains("message [raw line 2]"));
+    assert!(shown.contains("[test stderr excerpt]"));
     assert!(!shown.contains(&"x".repeat(513)));
     assert_eq!(saved_diagnostics(&shown), raw);
 }
