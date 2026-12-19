@@ -292,10 +292,8 @@ pub fn run(filter_name: Option<&str>, passthrough: bool) -> Result<()> {
         }
     }
     let mut output = apply_filter(filter_fn, &buf);
-    if matches!(filter_name, Some("ya" | "ya-test" | "ya-build")) && output.trim().is_empty() {
-        if let Some(error) = crate::cmds::yandex::ya_output::native_error(&buf, false) {
-            output = error.to_owned();
-        }
+    if matches!(filter_name, Some("ya" | "ya-test" | "ya-build")) {
+        crate::cmds::yandex::ya_output::restore_pipe_errors(&buf, &mut output);
     }
     if matches!(filter_name, Some("ya" | "ya-test"))
         && crate::cmds::yandex::source_lines::has_failures(&buf)

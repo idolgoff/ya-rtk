@@ -71,7 +71,7 @@ pub fn present_jsonl(raw: &str, expected_exit: Option<i32>) -> Option<String> {
 
 // a short failed command can otherwise lose both the diagnostic and the recovery path
 // pipes have no exit status, so only restore recognizable startup errors there
-pub(crate) fn native_error(raw: &str, failed: bool) -> Option<&str> {
+fn native_error(raw: &str, failed: bool) -> Option<&str> {
     let first = raw.split_inclusive('\n').next()?;
     if raw.len() <= tee::MIN_TEE_SIZE
         && !raw.trim().is_empty()
@@ -84,10 +84,92 @@ pub(crate) fn native_error(raw: &str, failed: bool) -> Option<&str> {
         .then_some(first)
 }
 
+// remember only diagnostic kinds, never a copy of the arguments or exception details
+#[derive(Default)]
+struct StartupErrors {
+    test_failure: bool,
+    unknown_option: bool,
+    file_log: bool,
+}
+
+impl StartupErrors {
+    fn observe(&mut self, line: &str) {
+        // a test can print these strings itself, so keep its ordinary failure coordinates
+        if self.test_failure || super::source_lines::native_failure(line).is_some() {
+            self.test_failure = true;
+            return;
+        }
+        self.unknown_option |= line
+            .strip_prefix("Do not know what to do with --")
+            .is_some_and(|tail| tail.starts_with(|c: char| c.is_ascii_alphanumeric()));
+        self.file_log |= line
+            .strip_prefix("Exception during module \"file_log\" initialization:")
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with(' '));
+    }
+
+    fn observe_output(&mut self, output: &str) {
+        for line in output.lines() {
+            self.observe(line);
+        }
+    }
+
+    fn restore(&self, shown: &mut Self, output: &mut String, budget: usize) -> bool {
+        if self.test_failure || (!self.unknown_option && !self.file_log) {
+            return false;
+        }
+        shown.observe_output(output);
+        let mut reasons = String::new();
+        if self.unknown_option && !shown.unknown_option {
+            reasons.push_str("ya: unknown option\n");
+        }
+        if self.file_log && !shown.file_log {
+            reasons.push_str("ya: file_log initialization failed\n");
+        }
+        if reasons.is_empty() {
+            return false;
+        }
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+        }
+
+        // reserve room for the cause using only filtered text, never replay hidden input
+        let available = budget.saturating_sub(reasons.len());
+        if output.len() > available {
+            let mut kept = String::new();
+            for line in output.split_inclusive('\n') {
+                if line.starts_with("… ") && line.ends_with(" suppressed\n") {
+                    continue;
+                }
+                if kept.len() + line.len() <= available {
+                    kept.push_str(line);
+                }
+            }
+            *output = kept;
+        }
+        output.push_str(&reasons);
+        true
+    }
+}
+
+// pipe input has no child status, so recover only explicit native diagnostics
+pub(crate) fn restore_pipe_errors(raw: &str, output: &mut String) {
+    if output.trim().is_empty() {
+        if let Some(error) = native_error(raw, false) {
+            *output = error.to_owned();
+            return;
+        }
+    }
+    let mut errors = StartupErrors::default();
+    errors.observe_output(raw);
+    errors.restore(&mut StartupErrors::default(), output, raw.len());
+}
+
 pub struct YaStreamFilter {
     text: Box<dyn StreamFilter>,
     structured: bool,
     native_recovery: bool,
+    startup: StartupErrors,
+    shown_startup: StartupErrors,
     text_emitted: bool,
     capture_truncated: bool,
     progress: ya_jsonl::ProgressState,
@@ -106,6 +188,8 @@ impl YaStreamFilter {
             text: Box::new(text),
             structured: false,
             native_recovery: false,
+            startup: StartupErrors::default(),
+            shown_startup: StartupErrors::default(),
             text_emitted: false,
             capture_truncated: false,
             progress: ya_jsonl::ProgressState::default(),
@@ -242,7 +326,11 @@ impl StreamFilter for YaStreamFilter {
                 .saturating_add(observed.as_ref().map_or(0, String::len));
             return observed;
         }
+        self.startup.observe(line);
         let output = self.text.feed_line(line);
+        if let Some(chunk) = &output {
+            self.shown_startup.observe_output(chunk);
+        }
         self.text_emitted |= output.as_ref().is_some_and(|text| !text.is_empty());
         self.emitted_bytes = self
             .emitted_bytes
@@ -255,6 +343,7 @@ impl StreamFilter for YaStreamFilter {
             String::new()
         } else {
             let output = self.text.flush();
+            self.shown_startup.observe_output(&output);
             self.text_emitted |= !output.is_empty();
             self.emitted_bytes = self.emitted_bytes.saturating_add(output.len());
             output
@@ -273,10 +362,10 @@ impl StreamFilter for YaStreamFilter {
     fn on_exit(&mut self, exit_code: i32, raw: &str) -> Option<String> {
         if !self.structured {
             let post = self.text.on_exit(exit_code, raw);
-            if exit_code != 0
-                && !self.text_emitted
-                && post.as_deref().is_none_or(|s| s.trim().is_empty())
-            {
+            if exit_code == 0 {
+                return post;
+            }
+            if !self.text_emitted && post.as_deref().is_none_or(|s| s.trim().is_empty()) {
                 if let Some(error) = native_error(raw, true) {
                     // choose the diagnostic and its recovery together before committing a tee
                     self.native_recovery = true;
@@ -292,7 +381,23 @@ impl StreamFilter for YaStreamFilter {
                     return Some(error.to_owned());
                 }
             }
-            return post;
+            let mut output = post.unwrap_or_default();
+            let remaining = self.input_bytes.saturating_sub(self.emitted_bytes);
+            if self
+                .startup
+                .restore(&mut self.shown_startup, &mut output, remaining)
+            {
+                self.native_recovery = true;
+                if let Some(hint) = self.capture_hint(
+                    raw,
+                    exit_code,
+                    remaining.saturating_sub(output.len()),
+                    self.emitted_bytes.saturating_add(output.len()),
+                ) {
+                    output.push_str(&hint);
+                }
+            }
+            return (!output.is_empty()).then_some(output);
         }
         if self.streaming_fallback {
             return self.capture_hint(raw, exit_code, DISPLAY_LIMIT, self.emitted_bytes);
