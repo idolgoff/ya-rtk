@@ -18,21 +18,62 @@ const DETAIL_BYTES: usize = 8 * 1024;
 const COMMAND_BYTES: usize = 1024;
 const PRIORITIES: usize = 4;
 
-pub fn run(path: &Path, line: Option<usize>, search: Option<&str>, page: usize) -> Result<()> {
-    let view = read(path, line, search, page).with_context(|| format!("saved ya log {path:?}"))?;
+#[derive(Clone, Debug)]
+pub struct FieldFilter {
+    field: String,
+    value: String,
+}
+
+impl std::str::FromStr for FieldFilter {
+    type Err = &'static str;
+
+    fn from_str(arg: &str) -> Result<Self, Self::Err> {
+        let (field, value) = arg.split_once('=').ok_or("expected FIELD=VALUE")?;
+        let mut bytes = field.bytes();
+        if !bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err("expected a field matching [A-Za-z_][A-Za-z0-9_]*");
+        }
+        Ok(Self {
+            field: field.to_owned(),
+            value: value.to_owned(),
+        })
+    }
+}
+
+pub fn line_literal(arg: &str) -> Result<String, &'static str> {
+    if arg.is_empty() || arg.contains(['\r', '\n']) {
+        return Err("expected a nonempty single-line literal");
+    }
+    Ok(arg.to_owned())
+}
+
+pub struct Query<'a> {
+    pub filters: &'a [FieldFilter],
+    pub search: Option<&'a str>,
+    pub matching_lines: Option<&'a str>,
+}
+
+pub fn run(path: &Path, line: Option<usize>, query: Query<'_>, page: usize) -> Result<()> {
+    let view = read(path, line, &query, page).with_context(|| format!("saved ya log {path:?}"))?;
     io::stdout().lock().write_all(view.as_bytes())?;
     Ok(())
 }
 
-fn read(path: &Path, line: Option<usize>, search: Option<&str>, page: usize) -> Result<String> {
+fn read(path: &Path, line: Option<usize>, query: &Query<'_>, page: usize) -> Result<String> {
     if !fs::metadata(path)?.is_file() {
         bail!("expected a regular file");
     }
     let mut reader = BufReader::new(File::open(path)?);
-    match (line, search) {
-        (Some(line), _) => detail(&mut reader, path, line, page),
-        (None, Some(query)) => search_index(&mut reader, path, query, page),
-        (None, None) => index(&mut reader, path, page),
+    if let Some(line) = line {
+        detail(&mut reader, path, line, page)
+    } else if query.filters.is_empty() && query.search.is_none() && query.matching_lines.is_none() {
+        index(&mut reader, path, page)
+    } else {
+        search_index(&mut reader, path, query, page)
     }
 }
 
@@ -84,23 +125,102 @@ fn index(reader: &mut BufReader<File>, path: &Path, page: usize) -> Result<Strin
     Ok(output)
 }
 
+// only use this fallback for text selection, never to present numeric values
+fn searchable_fields(raw: &str) -> Option<Map<String, Value>> {
+    serde_json::from_str::<serde::de::IgnoredAny>(raw).ok()?;
+    let masked = LITERALS.replace_all(raw, |captures: &regex::Captures<'_>| {
+        let token = &captures[0];
+        if token.starts_with('"') {
+            token.to_owned()
+        } else {
+            "null".to_owned()
+        }
+    });
+    serde_json::from_str(&masked).ok()
+}
+
+lazy_static::lazy_static! {
+    static ref LITERALS: regex::Regex =
+        regex::Regex::new(r#""(?:[^"\\]|\\.)*"|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"#).unwrap();
+}
+
+// use the exact source when a decimal would be rounded or underflow during rendering
+pub(super) fn needs_raw_numbers(raw: &str) -> bool {
+    has_wide_integer(raw)
+        || LITERALS.find_iter(raw).any(|m| {
+            let token = m.as_str();
+            !token.starts_with('"')
+                && token.contains(['.', 'e', 'E'])
+                && serde_json::from_str::<serde_json::Number>(token)
+                    .map_or(true, |v| v.to_string() != token)
+        })
+}
+
+pub(super) fn unsafe_control(ch: char) -> bool {
+    ch.is_control()
+        || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 fn search_index(
     reader: &mut impl BufRead,
     path: &Path,
-    query: &str,
+    query: &Query<'_>,
     page: usize,
 ) -> Result<String> {
     let start = (page - 1).saturating_mul(INDEX_ROWS);
     let end = start.saturating_add(INDEX_ROWS);
     let mut count = 0;
     let mut rows = String::new();
-    scan(reader, |line, record| {
-        if let Some((text, offset)) = record.find(query) {
-            if (start..end).contains(&count) {
-                let snippet = search_preview(text, offset, query.len());
-                rows.push_str(&format!("  line {line}: {} | {snippet}\n", record.label));
+    // count every result in file order but render only the requested window
+    let mut on_page = || {
+        let rank = count;
+        count += 1;
+        (start..end).contains(&rank)
+    };
+    scan(reader, |line, mut record| {
+        if record.label == "malformed JSON" {
+            // a valid event may contain a number outside serde_json's supported range
+            if let Some(fields) = searchable_fields(&record.raw) {
+                record.fields = Some(fields);
+                record.label = "unrecognized JSON";
             }
-            count += 1;
+        }
+        if !query
+            .filters
+            .iter()
+            .all(|filter| record.string_field(&filter.field) == Some(filter.value.as_str()))
+        {
+            return;
+        }
+        if let Some(literal) = query.matching_lines {
+            let Some(text) = record.string_field("text") else {
+                return;
+            };
+            for (i, part) in text.lines().enumerate() {
+                let Some(offset) = part.find(literal) else {
+                    continue;
+                };
+                if on_page() {
+                    let snippet = search_preview(part, offset, literal.len());
+                    writeln!(
+                        rows,
+                        "  line {line}, text line {}: {} | {snippet}",
+                        i + 1,
+                        record.label
+                    )
+                    .unwrap();
+                }
+            }
+        } else if let Some(literal) = query.search {
+            let Some((text, offset)) = record.find(literal) else {
+                return;
+            };
+            if on_page() {
+                let snippet = search_preview(text, offset, literal.len());
+                writeln!(rows, "  line {line}: {} | {snippet}", record.label).unwrap();
+            }
+        } else if on_page() {
+            writeln!(rows, "  line {line}: {}", record.preview()).unwrap();
         }
     })?;
     let pages = count.div_ceil(INDEX_ROWS).max(1);
@@ -108,7 +228,12 @@ fn search_index(
         bail!("search page {page} is past the end ({pages} pages)");
     }
     if count == 0 {
-        return Ok("Ya log search: no matching records.\n".into());
+        let unit = if query.matching_lines.is_some() {
+            "text lines"
+        } else {
+            "records"
+        };
+        return Ok(format!("Ya log search: no matching {unit}.\n"));
     }
     let end = end.min(count);
     let mut output = format!(
@@ -227,6 +352,10 @@ impl<'a> Record<'a> {
         }
     }
 
+    fn string_field(&self, key: &str) -> Option<&str> {
+        self.fields.as_ref()?.get(key)?.as_str()
+    }
+
     fn preview(&self) -> String {
         let mut output = self.label.to_owned();
         let text = if let Some(fields) = &self.fields {
@@ -269,7 +398,7 @@ impl<'a> Record<'a> {
         let Some(mut fields) = self.fields else {
             return Ok(self.raw);
         };
-        if has_wide_integer(&self.raw) {
+        if needs_raw_numbers(&self.raw) {
             return Ok(self.raw);
         }
         let mut detail = String::new();
@@ -312,7 +441,7 @@ fn search_preview(text: &str, offset: usize, match_len: usize) -> String {
     }
     let snippet = &text[offset - left_len..offset + matched_len + right_len];
     for ch in snippet.chars() {
-        if ch.is_control() {
+        if unsafe_control(ch) {
             output.extend(ch.escape_default());
         } else {
             output.push(ch);
@@ -327,7 +456,7 @@ fn search_preview(text: &str, offset: usize, match_len: usize) -> String {
 fn fit_snippet(chars: impl Iterator<Item = char>, mut remaining: usize) -> (usize, usize) {
     let mut bytes = 0;
     for ch in chars {
-        let width = if ch.is_control() {
+        let width = if unsafe_control(ch) {
             ch.escape_default().count()
         } else {
             ch.len_utf8()
@@ -353,7 +482,7 @@ fn preview(text: &str, max_bytes: usize) -> String {
 }
 
 fn visible(text: &str) -> Cow<'_, str> {
-    let escape = |ch: char| ch.is_control() && !matches!(ch, '\n' | '\t');
+    let escape = |ch: char| unsafe_control(ch) && !matches!(ch, '\n' | '\t');
     if !text.chars().any(escape) {
         return Cow::Borrowed(text);
     }
@@ -380,7 +509,7 @@ fn command_with_search(
     path: &Path,
     line: Option<usize>,
     page: Option<usize>,
-    search: Option<&str>,
+    query: Option<&Query<'_>>,
 ) -> Option<String> {
     let executable = quote_arg(std::env::current_exe().ok()?.to_str()?)?;
     let path = quote_arg(path.to_str()?)?;
@@ -389,12 +518,20 @@ fn command_with_search(
     if let Some(line) = line {
         write!(command, " --line {line}").unwrap();
     }
-    if let Some(search) = search {
-        if search.len() > COMMAND_BYTES || (cfg!(windows) && search.contains('"')) {
-            return None;
+    if let Some(query) = query {
+        for filter in query.filters {
+            if filter.field.len() + filter.value.len() > COMMAND_BYTES {
+                return None;
+            }
+            let arg = format!("{}={}", filter.field, filter.value);
+            push_literal(&mut command, "--where", &arg)?;
         }
-        let query = quote_arg(search)?;
-        write!(command, " --search={query}").ok()?;
+        if let Some(literal) = query.search {
+            push_literal(&mut command, "--search", literal)?;
+        }
+        if let Some(literal) = query.matching_lines {
+            push_literal(&mut command, "--matching-lines", literal)?;
+        }
     }
     if let Some(page) = page {
         write!(command, " --page {page}").unwrap();
@@ -403,8 +540,16 @@ fn command_with_search(
     (command.len() <= COMMAND_BYTES).then_some(command)
 }
 
+fn push_literal(command: &mut String, flag: &str, literal: &str) -> Option<()> {
+    if literal.len() > COMMAND_BYTES || (cfg!(windows) && literal.contains('"')) {
+        return None;
+    }
+    write!(command, " {flag}={}", quote_arg(literal)?).ok()?;
+    (command.len() <= COMMAND_BYTES).then_some(())
+}
+
 fn quote_arg(arg: &str) -> Option<String> {
-    if arg.is_empty() || arg.chars().any(char::is_control) {
+    if arg.is_empty() || arg.chars().any(unsafe_control) {
         return None;
     }
     let quoted = if cfg!(windows) {

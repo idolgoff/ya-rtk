@@ -173,6 +173,9 @@ rtk ya test -F '*order*' -r path
 rtk ya make python -r           # Build progress collapsed
 rtk ya-log 'saved ya log.jsonl' # Index diagnostics from an existing log
 rtk ya-log --search 'TestOrder' -- 'saved ya log.jsonl'
+rtk ya-log --where type=message --where severity=warning -- 'saved ya log.jsonl'
+rtk ya-log --where type=fail --matching-lines 'expected:' -- 'saved ya log.jsonl'
+rtk ya-log --progress --brief -- 'saved ya log.jsonl'
 rtk ya-log 'saved ya log.jsonl' --line 42 --page 2
 rtk arc status                  # Compact like git status
 rtk arc log -n 20               # Oneline bias
@@ -184,12 +187,30 @@ rtk arc show HEAD               # Compact commit + patch
 final records. `--line` uses one-based physical line numbers in the saved file.
 It shows decoded multiline text and JSON fields, or the captured text for a
 native or malformed line. For integer IDs outside the signed and unsigned 64-bit
-ranges, the detail view keeps the original JSON line, including its escapes,
-to preserve every digit. Use `--search` for a case-sensitive literal in decoded
+ranges or numeric spellings that would change on decoding, the detail view
+keeps the original JSON line, including its escapes, to preserve every digit. Use `--search` for a case-sensitive literal in decoded
 JSON string values or native text. Each matching line contributes one excerpt
 in file order. Use `--search=--flag` when the query starts with a dash.
 Use `--page` to continue the index, search results or a long line.
 The printed continuation uses shell quoting for POSIX shells or PowerShell.
+If a continuation is too long or contains unsafe characters, repeat the same
+command with the suggested page number.
+
+Repeat `--where FIELD=VALUE` to require all exact top-level JSON string values.
+Field names are ASCII identifiers. You can combine filters with `--search`
+or `--matching-lines TEXT`. The latter selects each matching line once from
+the decoded top-level `text` string, showing its physical record and its
+one-based line within that string. It accepts a single-line case-sensitive
+literal. Filtered results use file order and support `--page`.
+
+Use `--progress` for JSON or add `--brief` for a shorter common-case view.
+Both inspect up to the last 256 KiB of a supplied regular file, skipping
+an unterminated final line. This is a snapshot of a log you already have.
+RTK does not create a new live capture or read a neighboring status file.
+`process=unknown` applies even if all counters agree or a `finished` event
+reports an exit code. Check the original process for completion. Complex
+snapshots retain JSON. Oversized or numerically ambiguous details are marked
+`details_omitted` and remain in the original file.
 
 When a failed build already shows the failure and has a complete saved log,
 RTK can replace long final tips and advice with a command to read that record.
@@ -198,8 +219,13 @@ A missing or partial capture keeps the guidance inline.
 When a failing native `ya` command would otherwise produce an empty answer,
 RTK shows short errors up to the 500-byte capture threshold. For a longer
 `file_log` initialization failure it can show the first line and a saved-log
-link. Explicit `ya-test` and `ya-build` pipes have no exit status, so this
-fallback only recognizes specific argument and startup error messages.
+link. If the filter retains warnings but hides a recognized option or
+`file_log` startup error, RTK adds a short cause without copying argument
+values. Explicit `ya`, `ya-test` and `ya-build` pipes have no child exit status,
+so this fallback only recognizes specific argument and startup messages.
+A recovery link requires a successful save and enough space in the response.
+For repeated test stderr excerpts, the physical line in each header and a
+shared reader command provide access to the saved output.
 
 For a dirty `arc status`, the compact file list keeps native ahead, behind and
 diverged tracking information, including upstream names and push or pull advice.
