@@ -9,6 +9,17 @@ mod unix {
     use std::time::Duration;
     use tempfile::tempdir;
 
+    const ARC_AHEAD: &str = concat!(
+        "Your branch have 1 more commits than 'arcadia/example'.\n",
+        "  (use \"arc push\" to publish your local commits)\n",
+    );
+    const ARC_BEHIND: &str = concat!(
+        "'arcadia/trunk' have 79502 more commits than your branch.\n",
+        "Your branch can be fast-forwarded.\n",
+        "  (use \"arc pull\" to update your local branch)\n",
+    );
+    const ARC_DIVERGED: &str = "Your branch and 'arcadia/example' have diverged,\n";
+
     fn arc_stub(dir: &Path) -> PathBuf {
         let bin = dir.join("bin");
         fs::create_dir(&bin).expect("bin dir");
@@ -139,6 +150,79 @@ mod unix {
         let output = run_rtk(&["arc", "status"], None, raw, "");
         assert!(output.status.success());
         assert_eq!(output.stdout, b"* trunk\n M path/file.txt\n");
+    }
+
+    #[test]
+    fn arc_status_compacts_dirty_paths_with_native_tracking() {
+        let inventory = concat!(
+            "\nChanges to be committed:\n",
+            "  (use \"arc reset HEAD <file>...\" to unstage)\n",
+            "     new file:    path/staged.txt\n",
+            "\nChanges not staged for commit:\n",
+            "  (use \"arc add/rm <file>...\" to update what will be committed)\n",
+            "  (use \"arc checkout <file>...\" to discard changes in working directory)\n",
+            "     modified:    path/file.txt\n",
+            "\nUnmerged paths:\n",
+            "  (use \"arc add <file>...\" to mark resolution)\n",
+            "     both modified:   path/conflict.txt\n",
+            "\nUntracked files:\n",
+            "  (use \"arc add <file>...\" to include in what will be committed)\n",
+            "    path/new.txt\n",
+        );
+        let diverged =
+            format!("{ARC_DIVERGED}and have 393 and 2 different commit each, respectively.\n");
+        let diverged_plural = diverged.replace("different commit ", "different commits ");
+        for tracking in [ARC_AHEAD, ARC_BEHIND, &diverged, &diverged_plural] {
+            let raw = format!("On branch topic\n{tracking}{inventory}");
+            let output = run_rtk(&["arc", "status"], None, &raw, "");
+            assert!(output.status.success());
+            assert_eq!(
+                output.stdout,
+                format!(
+                    "* topic\n{tracking}A  path/staged.txt\n M path/file.txt\nUU path/conflict.txt\n?? path/new.txt\n"
+                )
+                .as_bytes(),
+            );
+        }
+    }
+
+    #[test]
+    fn arc_status_keeps_unknown_or_misplaced_advice_after_native_tracking() {
+        for inventory in [
+            "    new.txt\n  (use \"arc pull\" only after confirming warning: would overwrite changes)\n",
+            "    new.txt\n  (use \"arc push\" to publish your local commits)\n",
+            "  (use \"arc add <file>...\" to mark resolution)\n    new.txt\n",
+            "    new.txt\n  (use \"arc add <file>...\" to include in what will be committed)\n",
+        ] {
+            let raw = format!("On branch topic\n{ARC_AHEAD}Untracked files:\n{inventory}");
+            let output = run_rtk(&["arc", "status"], None, &raw, "");
+            assert!(output.status.success());
+            assert_eq!(output.stdout, raw.as_bytes());
+        }
+    }
+
+    #[test]
+    fn arc_status_keeps_clean_or_unrecognized_native_tracking_output() {
+        let clean =
+            format!("On branch topic\n{ARC_BEHIND}\nnothing to commit, working directory clean");
+        let output = run_rtk(&["arc", "status"], None, &clean, "");
+        assert!(output.status.success());
+        assert_eq!(output.stdout, clean.as_bytes());
+
+        for tracking in [
+            ARC_AHEAD.replace("1 more", "one more"),
+            ARC_AHEAD.lines().next().expect("ahead header").to_owned() + "\n",
+            ARC_BEHIND.replace("arc pull", "arc fetch"),
+            format!("{ARC_DIVERGED}and have 3 different commits.\n"),
+            format!("{ARC_AHEAD}{ARC_BEHIND}"),
+            format!("{ARC_AHEAD}On branch other\n"),
+            format!("{ARC_AHEAD}warning: stale tracking information\n"),
+        ] {
+            let raw = format!("On branch topic\n{tracking}\nUntracked files:\n    path/new.txt\n");
+            let output = run_rtk(&["arc", "status"], None, &raw, "");
+            assert!(output.status.success());
+            assert_eq!(output.stdout, raw.as_bytes());
+        }
     }
 
     #[test]
