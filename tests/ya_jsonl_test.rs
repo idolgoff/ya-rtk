@@ -1202,3 +1202,75 @@ fn preserves_wide_integer_ids_in_summary_and_saved_detail() {
     assert!(shown.contains(finish));
     assert!(shown.contains("not summarized"));
 }
+
+#[test]
+fn keeps_native_ya_errors_when_no_summary_or_recovery_would_be_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let usage = "Do not know what to do with --example-option value\n";
+    let startup = "Exception during module \"file_log\" initialization: permission denied\n";
+    let traceback = format!("{startup}{}", "native frame\n".repeat(90));
+    for (mode, filter) in [("test", "ya-test"), ("make", "ya-build")] {
+        for (raw, expected) in [(usage, usage), (traceback.as_str(), startup)] {
+            let shown = combined(&pipe(dir.path(), filter, raw));
+            assert_eq!(shown, expected);
+        }
+        let noise = "native progress\n";
+        assert!(combined(&pipe(dir.path(), filter, noise)).is_empty());
+        install_fake_ya(dir.path(), "");
+        fs::write(
+            dir.path().join("ya"),
+            "#!/bin/sh\ncat producer.jsonl >&2\nexit \"$RTK_JSONL_TEST_EXIT\"\n",
+        )
+        .unwrap();
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let paths =
+            std::iter::once(dir.path().to_path_buf()).chain(std::env::split_paths(&inherited));
+        let path = std::env::join_paths(paths).unwrap();
+        let padded = format!("{:<488}\nframe\nframe\n", startup.trim_end());
+        let boundary = "x".repeat(499);
+        for (status, raw, expected) in [
+            (4, usage, usage),
+            (254, "Stop\n", "Stop\n"),
+            (1, &traceback, &traceback),
+            (0, noise, ""),
+            (1, "", ""),
+            (1, "Error: kept\n", "Error: kept\n"),
+        ] {
+            fs::write(dir.path().join("producer.jsonl"), raw).unwrap();
+            let result = base_command(dir.path())
+                .args(["ya", mode])
+                .env("PATH", &path)
+                .env("RTK_JSONL_TEST_EXIT", status.to_string())
+                .env("RTK_TEE", "0")
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(status));
+            assert_eq!(combined(&result), expected, "{mode} {status}");
+        }
+        for raw in [&padded, &boundary, &traceback] {
+            fs::write(dir.path().join("producer.jsonl"), raw).unwrap();
+            let result = base_command(dir.path())
+                .args(["ya", mode])
+                .env("PATH", &path)
+                .env("RTK_JSONL_TEST_EXIT", "1")
+                .env("RTK_TEE", "1")
+                .output()
+                .unwrap();
+            let shown = combined(&result);
+            assert_eq!(result.status.code(), Some(1));
+            if raw == &traceback {
+                assert!(shown.starts_with(startup) && shown.len() < raw.len());
+                let saved = fs::read_dir(dir.path().join("tee"))
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .any(|file| {
+                        shown.contains(file.path().to_str().unwrap())
+                            && fs::read_to_string(file.path()).unwrap() == *raw
+                    });
+                assert!(saved, "{shown}");
+            } else {
+                assert_eq!(shown.trim_end(), raw.trim_end());
+            }
+        }
+    }
+}

@@ -69,9 +69,25 @@ pub fn present_jsonl(raw: &str, expected_exit: Option<i32>) -> Option<String> {
     Some(raw.to_owned())
 }
 
+// a short failed command can otherwise lose both the diagnostic and the recovery path
+// pipes have no exit status, so only restore recognizable startup errors there
+pub(crate) fn native_error(raw: &str, failed: bool) -> Option<&str> {
+    let first = raw.split_inclusive('\n').next()?;
+    if raw.len() <= tee::MIN_TEE_SIZE
+        && !raw.trim().is_empty()
+        && (failed || first.starts_with("Do not know what to do with --"))
+    {
+        return Some(raw);
+    }
+    (first.starts_with("Exception during module \"file_log\" initialization: ")
+        && first.len() < tee::MIN_TEE_SIZE)
+        .then_some(first)
+}
+
 pub struct YaStreamFilter {
     text: Box<dyn StreamFilter>,
     structured: bool,
+    native_recovery: bool,
     text_emitted: bool,
     capture_truncated: bool,
     progress: ya_jsonl::ProgressState,
@@ -89,6 +105,7 @@ impl YaStreamFilter {
         Self {
             text: Box::new(text),
             structured: false,
+            native_recovery: false,
             text_emitted: false,
             capture_truncated: false,
             progress: ya_jsonl::ProgressState::default(),
@@ -245,7 +262,7 @@ impl StreamFilter for YaStreamFilter {
     }
 
     fn handles_tee(&self) -> bool {
-        self.structured
+        self.structured || self.native_recovery
     }
 
     fn on_capture_truncated(&mut self) {
@@ -255,7 +272,27 @@ impl StreamFilter for YaStreamFilter {
 
     fn on_exit(&mut self, exit_code: i32, raw: &str) -> Option<String> {
         if !self.structured {
-            return self.text.on_exit(exit_code, raw);
+            let post = self.text.on_exit(exit_code, raw);
+            if exit_code != 0
+                && !self.text_emitted
+                && post.as_deref().is_none_or(|s| s.trim().is_empty())
+            {
+                if let Some(error) = native_error(raw, true) {
+                    // choose the diagnostic and its recovery together before committing a tee
+                    self.native_recovery = true;
+                    if error.len() < raw.len() {
+                        let budget = raw.len().min(DISPLAY_LIMIT) - error.len();
+                        if let Some(hint) = self.capture_hint(raw, exit_code, budget, error.len()) {
+                            return Some(format!("{error}{hint}"));
+                        }
+                        if !self.capture_truncated && raw.len() <= DISPLAY_LIMIT {
+                            return Some(raw.to_owned());
+                        }
+                    }
+                    return Some(error.to_owned());
+                }
+            }
+            return post;
         }
         if self.streaming_fallback {
             return self.capture_hint(raw, exit_code, DISPLAY_LIMIT, self.emitted_bytes);

@@ -195,6 +195,12 @@ When a failed build already shows the failure and has a complete saved log,
 RTK can replace long final tips and advice with a command to read that record.
 A missing or partial capture keeps the guidance inline.
 
+When a failing native `ya` command would otherwise produce an empty answer,
+RTK shows short errors up to the 500-byte capture threshold. For a longer
+`file_log` initialization failure it can show the first line and a saved-log
+link. Explicit `ya-test` and `ya-build` pipes have no exit status, so this
+fallback only recognizes specific argument and startup error messages.
+
 For a dirty `arc status`, the compact file list keeps native ahead, behind and
 diverged tracking information, including upstream names and push or pull advice.
 Unrecognized tracking or misplaced advice preserves the original output.
